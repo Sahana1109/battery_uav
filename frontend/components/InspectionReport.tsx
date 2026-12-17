@@ -1,17 +1,19 @@
 "use client";
 
 import { humanizeDiagnosticCode, humanizeFeature, humanizePartition } from "@/lib/labels";
-import type { BatteryOverviewResponse, PredictionResponse } from "@/lib/types";
+import type { BatteryOverviewResponse, ModelPerformanceResponse, PredictionResponse } from "@/lib/types";
 import { fmt, resolveEffectiveSoh } from "@/lib/ui";
 import { DUTY_PROFILES, evaluateDutyProfile } from "./MissionReadiness";
 
 export function InspectionReport({
   overview,
   pred,
+  perf,
   generatedAt,
 }: {
   overview: BatteryOverviewResponse | null;
   pred: PredictionResponse | null;
+  perf: ModelPerformanceResponse | null;
   generatedAt: string | null;
 }) {
   if (!overview || !pred) return null;
@@ -327,6 +329,54 @@ export function InspectionReport({
           Engineering Verification Note: Model forecasts, conformal intervals, and load eligibility scores are calibrated on NASA Ames PCoE 18650 bench cycles for inspection planning and do not replace hardware BMS protection limits or flight-worthiness certification.
         </p>
       </section>
+
+      {perf ? (
+        <section className="print-section mt-2">
+          <h2 className="border-b border-line pb-0.5 text-[9px] font-bold uppercase tracking-[0.08em] text-ink-mute">
+            7. Verified Model Evaluation Metrics &amp; Global SHAP Drivers (Held-Out NASA Test Cells)
+          </h2>
+          <table className="mt-1 w-full border-collapse text-[8.5px]">
+            <thead>
+              <tr className="border-b border-line bg-canvas text-left text-[8px] uppercase text-ink-mute">
+                <th className="px-1.5 py-0.5">Model Task</th>
+                <th className="px-1.5 py-0.5">Architecture</th>
+                <th className="px-1.5 py-0.5">Test MAE</th>
+                <th className="px-1.5 py-0.5">Test RMSE</th>
+                <th className="px-1.5 py-0.5">Test R&sup2;</th>
+                <th className="px-1.5 py-0.5">90% Conformal Coverage</th>
+                <th className="px-1.5 py-0.5">Top Global SHAP Drivers</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {Object.entries(perf.models).map(([key, m]) => {
+                if (!m?.available) return null;
+                const isAnom = key === "anomaly";
+                const topShap = (m.global_shap_importance ?? [])
+                  .slice(0, 3)
+                  .map((s) => `${humanizeFeature(s.feature)} (${fmt(s.mean_abs_shap, 3)})`)
+                  .join(", ");
+                return (
+                  <tr key={key}>
+                    <td className="px-1.5 py-0.5 font-medium">{m.task_name ?? key}</td>
+                    <td className="px-1.5 py-0.5 text-ink-mute">{m.model_name ?? "\u2014"}</td>
+                    <td className="num px-1.5 py-0.5">{isAnom ? "\u2014" : fmt(m.metrics?.test_mae, 4)}</td>
+                    <td className="num px-1.5 py-0.5">{isAnom ? "\u2014" : fmt(m.metrics?.test_rmse, 4)}</td>
+                    <td className="num px-1.5 py-0.5">{isAnom ? "\u2014" : fmt(m.metrics?.test_r2, 4)}</td>
+                    <td className="num px-1.5 py-0.5">
+                      {isAnom
+                        ? `Outlier rate ${fmt((m.metrics?.test_statistical_anomaly_rate ?? 0) * 100, 2)}%`
+                        : m.metrics?.conformal_coverage !== undefined
+                          ? `${fmt(m.metrics.conformal_coverage * 100, 1)}%`
+                          : "\u2014"}
+                    </td>
+                    <td className="px-1.5 py-0.5 text-ink-mute">{topShap || (isAnom ? "Local KernelExplainer on decision_function" : "\u2014")}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
     </div>
   );
 }

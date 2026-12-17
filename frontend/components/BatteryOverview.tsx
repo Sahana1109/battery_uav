@@ -1,204 +1,320 @@
 "use client";
 
-import { useState } from "react";
-import { CheckCircle2, Info, Zap } from "lucide-react";
-import { humanizePartition } from "@/lib/labels";
-import type { BatteryOverviewResponse } from "@/lib/types";
-import { fmt } from "@/lib/ui";
-import { Badge, Card, CardHeader } from "./primitives";
+import {
+  AlertOctagon,
+  AlertTriangle,
+  CheckCircle2,
+  Radio,
+  ShieldAlert,
+} from "lucide-react";
+import type {
+  BatteryOverviewResponse,
+  BatteryPhysicsResponse,
+  DaqStatusResponse,
+  PackEvaluateResponse,
+  PredictionResponse,
+} from "@/lib/types";
+import { cx, fmt, resolveEffectiveSoh, type Tone } from "@/lib/ui";
+import { Badge, Card } from "./primitives";
 
-function KpiTile({
+function OverviewTile({
   label,
-  tag,
   value,
   unit,
-  sub,
+  onClick,
 }: {
   label: string;
-  tag: "Recorded" | "Derived";
   value: string;
   unit?: string;
-  sub?: string;
+  onClick?: () => void;
 }) {
-  return (
-    <div className="card px-3.5 py-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="eyebrow !text-[10.5px]">{label}</span>
-        <span
-          className={`rounded-[4px] border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.05em] ${
-            tag === "Recorded"
-              ? "border-line bg-canvas text-ink-mute"
-              : "border-sky-fg/25 bg-sky-bg text-sky-fg"
-          }`}
-        >
-          {tag}
-        </span>
-      </div>
-      <div className="mt-1.5 flex items-baseline gap-1">
-        <span className="num text-[22px] font-semibold leading-6 text-ink">{value}</span>
+  const inner = (
+    <div className="flex h-full flex-col justify-between rounded-[9px] border border-line bg-surface p-3 text-left transition hover:border-ink/30">
+      <div className="text-[14.5px] font-bold leading-snug text-ink">{label}</div>
+      <div className="mt-2 flex items-baseline gap-1">
+        <span className="num text-[21px] font-semibold leading-6 text-ink">{value}</span>
         {unit ? <span className="text-xs text-ink-mute">{unit}</span> : null}
       </div>
-      {sub ? <p className="num mt-1 truncate text-[11px] text-ink-mute" title={sub}>{sub}</p> : null}
     </div>
   );
-}
 
-export function BatteryOverview({ overview }: { overview: BatteryOverviewResponse | null }) {
-  const [showAudit, setShowAudit] = useState(false);
-
-  if (!overview) {
+  if (onClick) {
     return (
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {Array.from({ length: 10 }, (_, i) => (
-          <div key={i} className="card h-[92px] animate-pulseDot" aria-hidden />
-        ))}
-      </div>
+      <button type="button" onClick={onClick} className="h-full w-full text-left">
+        {inner}
+      </button>
     );
   }
+  return inner;
+}
 
-  const m = overview.direct_measurements;
-  const k = overview.calculated_kpis;
-  const q = overview.quality_and_censoring;
+export function BatteryOverview({
+  overview,
+  pred,
+  physics,
+  pack,
+  daq,
+  onSelectWeakestCell,
+}: {
+  overview: BatteryOverviewResponse | null;
+  pred: PredictionResponse | null;
+  physics: BatteryPhysicsResponse | null;
+  pack: PackEvaluateResponse | null;
+  daq: DaqStatusResponse | null;
+  onSelectWeakestCell?: (cellId: string) => void;
+}) {
 
-  const earlyCutoffs = q.early_voltage_cutoffs ?? 0;
-  const partialStops = q.partial_test_stops ?? 0;
-  const hasNotes = earlyCutoffs > 0 || partialStops > 0 || q.invalid_eis_fits > 0 || Boolean(q.imp_condition_warning);
+  const liveActive = Boolean(daq?.health_state && daq.source_mode !== "disconnected");
+  const liveState = liveActive ? daq?.health_state ?? null : null;
+
+  // Resolve overall Green / Amber / Red condition honestly
+  let overallTone: Tone = "neutral";
+  let conditionTitle = "LOADING TELEMETRY";
+  let conditionSub = "";
+
+  if (liveState) {
+    overallTone = liveState.status === "red" ? "coral" : liveState.status === "amber" ? "amber" : "sage";
+    conditionTitle =
+      liveState.status === "red"
+        ? "RED · CRITICAL CONDITION"
+        : liveState.status === "amber"
+          ? "AMBER · NEEDS ATTENTION"
+          : "GREEN · HEALTHY / SAFE";
+    conditionSub =
+      liveState.status === "red"
+        ? (liveState.reasons_red[0] ?? "Critical electrical, thermal, or health threshold breached — stop operation.")
+        : liveState.status === "amber"
+          ? (liveState.reasons_amber[0] ?? "Elevated stress or parameter drift detected — inspect flagged cell.")
+          : "All pack cells operating within nominal safety limits.";
+  } else if (overview && pred) {
+    const { value: effSoh } = resolveEffectiveSoh(
+      overview.calculated_kpis.soh_initial_pct,
+      overview.calculated_kpis.soh_nominal_pct,
+    );
+    const hasCrit =
+      overview.quality_and_censoring.is_crashed_cohort ||
+      pred.maintenance.status === "Engineering Review Required" ||
+      (effSoh !== null && effSoh < 75);
+    const hasWarn =
+      pred.anomaly.is_anomalous ||
+      pred.maintenance.status !== "Normal" ||
+      (effSoh !== null && effSoh < 85);
+
+    if (hasCrit) {
+      overallTone = "coral";
+      conditionTitle = "RED · CRITICAL CONDITION";
+      conditionSub =
+        pred.maintenance.detected_issue ||
+        (pred.anomaly.is_anomalous
+          ? "Confirmed thermal, resistance, or rapid capacity-drop anomaly"
+          : "Critical capacity fade or internal resistance threshold breached");
+    } else if (hasWarn) {
+      overallTone = "amber";
+      conditionTitle = "AMBER · WARNING / NEEDS ATTENTION";
+      conditionSub =
+        pred.maintenance.detected_issue ||
+        "Early degradation or parameter drift detected — monitor cell closely";
+    } else {
+      overallTone = "sage";
+      conditionTitle = "GREEN · SAFE / HEALTHY";
+      conditionSub = "Operating within nominal health, thermal, and resistance limits";
+    }
+  }
+
+  // Extract values honoring Measured vs Derived vs Predicted distinction
+  const m = overview?.direct_measurements;
+  const k = overview?.calculated_kpis;
+  const { value: cellSoh } = resolveEffectiveSoh(k?.soh_initial_pct ?? null, k?.soh_nominal_pct ?? null);
+
+  const sohDisplay = liveState
+    ? fmt(liveState.soh.soh_combined_pct, 1)
+    : fmt(cellSoh, 1);
+
+  const socDisplay = liveState
+    ? fmt(liveState.pack.soc_ekf_pct, 1)
+    : physics?.available && physics.ecm_ekf
+      ? fmt(physics.ecm_ekf.soc_ekf_mid_pct, 1)
+      : fmt(k?.soc_cycle_pct, 1);
+
+  const resDisplay = liveState
+    ? `${fmt(liveState.pack.rdc_mean_ohm * 1000, 1)}`
+    : m?.re_mOhm !== null && m?.re_mOhm !== undefined
+      ? `${fmt(m.re_mOhm, 1)} / ${fmt(m.rct_mOhm, 1)}`
+      : "Unavailable";
+
+  const tempDisplay = liveState
+    ? fmt(Math.max(...liveState.cells.map((c) => c.temp_c)), 1)
+    : fmt(m?.temperature_degC, 1);
+
+  const weakestId = liveState
+    ? liveState.pack.weakest_cell_id
+    : pack?.weakest_rul_cell ?? overview?.battery_id ?? "—";
+
+  const sopValue = liveState
+    ? `${fmt(liveState.pack.sop_discharge_kw, 3)}`
+    : pack
+      ? `${fmt(pack.pack_sop_discharge_kw, 3)}`
+      : physics?.available && physics.ecm_ekf
+        ? `${fmt(physics.ecm_ekf.sop_discharge_mid_w / 1000, 3)}`
+        : "Unavailable";
+
+  const enduranceValue = liveState
+    ? `${fmt(liveState.pack.estimated_endurance_min, 1)}`
+    : pack?.pack_telemetry_frames?.length
+      ? `${fmt(pack.pack_telemetry_frames[pack.pack_telemetry_frames.length - 1].estimated_endurance_min, 1)}`
+      : "Unavailable";
+
+  const overviewTiles: {
+    key: string;
+    label: string;
+    tag: "Measured" | "Derived" | "Predicted";
+    value: string;
+    unit?: string;
+    onClick?: () => void;
+  }[] = [
+    {
+      key: "soh",
+      label: "Battery Health",
+      tag: liveState ? "Predicted" : "Derived",
+      value: sohDisplay,
+      unit: sohDisplay !== "Unavailable" ? "%" : undefined,
+    },
+    {
+      key: "soc",
+      label: "Remaining Charge",
+      tag: "Derived",
+      value: socDisplay,
+      unit: socDisplay !== "Unavailable" ? "%" : undefined,
+    },
+    {
+      key: "dcir",
+      label: "Resistance",
+      tag: liveState ? "Derived" : "Measured",
+      value: resDisplay,
+      unit: resDisplay !== "Unavailable" ? "mΩ" : undefined,
+    },
+    {
+      key: "temp",
+      label: "Surface Temperature",
+      tag: "Measured",
+      value: tempDisplay,
+      unit: tempDisplay !== "Unavailable" ? "°C" : undefined,
+    },
+    {
+      key: "weakest",
+      label: "Weakest Cell",
+      tag: "Derived",
+      value: weakestId,
+      onClick: onSelectWeakestCell && weakestId !== "—" ? () => onSelectWeakestCell(weakestId) : undefined,
+    },
+    {
+      key: "sop",
+      label: "Available Power",
+      tag: "Derived",
+      value: sopValue,
+      unit: sopValue !== "Unavailable" ? "kW" : undefined,
+    },
+    {
+      key: "endurance",
+      label: "Est. Endurance",
+      tag: "Predicted",
+      value: enduranceValue,
+      unit: enduranceValue !== "Unavailable" ? "min" : undefined,
+    },
+  ];
+  const derivedTiles = overviewTiles.filter((t) => t.tag === "Derived");
+  const measuredAndPredictedTiles = overviewTiles.filter((t) => t.tag !== "Derived");
+
+  // Honest connection mode & error status (only show mode badge when live/replay stream is active)
+  const isHardware = Boolean(daq?.is_live_hardware);
+  const streamActive = Boolean(daq && daq.source_mode !== "disconnected");
+  const modeLabel = isHardware
+    ? "LIVE HARDWARE DAQ"
+    : daq?.source_mode === "replay_demo"
+      ? `REPLAY / DEMO STREAM · ${daq.replay_speed}×`
+      : null;
 
   return (
-    <section className="flex flex-col gap-3">
-      <Card>
-        <CardHeader
-          title={`Cell Health & Telemetry Summary · ${overview.battery_id}`}
-          sub={`${overview.chemistry} · ${humanizePartition(overview.split)} · Chamber Temp ${fmt(m.ambient_temperature_degC, 0)} °C · Cycle ${m.cycle_idx} of ${m.total_valid_cycles}`}
-          right={
-            <div className="flex flex-wrap items-center gap-1.5">
-              {q.is_crashed_cohort ? <Badge tone="coral">Testbed Software Crash Cohort</Badge> : null}
-              {q.is_censored ? <Badge tone="amber">Ongoing / Above 80% Limit</Badge> : <Badge tone="sage">End-of-Life Reached (Cycle {q.eol_cycle_idx})</Badge>}
-              {earlyCutoffs > 0 ? (
-                <Badge tone="amber" className="gap-1">
-                  <Zap size={11} aria-hidden />
-                  {earlyCutoffs} Early Voltage Cutoff{earlyCutoffs > 1 ? "s" : ""}
-                </Badge>
-              ) : null}
-              {hasNotes ? (
-                <button
-                  type="button"
-                  onClick={() => setShowAudit((v) => !v)}
-                  aria-expanded={showAudit}
-                  className="inline-flex items-center gap-1 rounded-full border border-line bg-canvas px-2.5 py-0.5 text-[11px] font-medium text-ink-2 transition hover:bg-surface"
-                  title="View lab test record handling details"
-                >
-                  <Info size={12} aria-hidden />
-                  Data Verified · Audit
-                </button>
-              ) : (
-                <Badge tone="sage" className="gap-1">
-                  <CheckCircle2 size={11} aria-hidden />
-                  Data Verified
-                </Badge>
-              )}
+    <Card>
+      {/* Top Status Banner */}
+      <div
+        className={cx(
+          "flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3",
+          overallTone === "coral"
+            ? "border-coral-line bg-coral-bg text-coral-fg"
+            : overallTone === "amber"
+              ? "border-amber-line bg-amber-bg text-amber-fg"
+              : overallTone === "sage"
+                ? "border-sage-line bg-sage-bg text-sage-fg"
+                : "border-line bg-canvas text-ink-2",
+        )}
+      >
+        <div className="flex items-center gap-3">
+          {overallTone === "coral" ? (
+            <AlertOctagon size={26} className="shrink-0" aria-hidden />
+          ) : overallTone === "amber" ? (
+            <ShieldAlert size={26} className="shrink-0" aria-hidden />
+          ) : (
+            <CheckCircle2 size={26} className="shrink-0" aria-hidden />
+          )}
+          <div>
+            <div className="text-[18px] font-extrabold leading-tight tracking-[0.06em] sm:text-[20px]">
+              {conditionTitle}
             </div>
-          }
-        />
+            {conditionSub ? <p className="mt-0.5 text-[14px] font-medium">{conditionSub}</p> : null}
+          </div>
+        </div>
 
-        {showAudit && hasNotes ? (
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-b border-line bg-canvas/70 px-4 py-2 text-xs text-ink-2">
-            {earlyCutoffs > 0 ? (
-              <span>
-                <b className="text-ink">Early Voltage Cutoffs ({earlyCutoffs}):</b> Terminal voltage hit under-voltage limit prematurely (cold/high-load sag); tracked as reliability events separately from long-term chemical health.
-              </span>
+        {streamActive ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {modeLabel ? (
+              <Badge tone={isHardware ? "sage" : "amber"} className="gap-1.5">
+                <Radio size={12} aria-hidden />
+                {modeLabel}
+              </Badge>
             ) : null}
-            {partialStops > 0 ? (
-              <span>
-                <b className="text-ink">Partial Lab Stops ({partialStops}):</b> Incomplete test runs stopped mid-discharge cleanly omitted so health trends stay accurate.
-              </span>
-            ) : null}
-            {q.invalid_eis_fits > 0 ? (
-              <span>
-                <b className="text-ink">Impedance Conditioning ({q.invalid_eis_fits}):</b> Out-of-range testbed circuit fits filtered automatically.
-              </span>
-            ) : null}
-            {q.imp_condition_warning ? (
-              <span>
-                <b className="text-ink">Thermal Condition:</b> {q.imp_condition_warning}
-              </span>
+            {daq?.stale ? (
+              <Badge tone="coral" className="gap-1">
+                <AlertTriangle size={12} aria-hidden />
+                STALE DATA · {fmt(daq.stale_age_s, 1)} s
+              </Badge>
+            ) : daq?.last_update_iso ? (
+              <Badge tone="neutral">
+                Updated: {new Date(daq.last_update_iso).toLocaleTimeString()}
+              </Badge>
             ) : null}
           </div>
         ) : null}
+      </div>
 
-        <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-5">
-          <KpiTile
-            label="Battery Health (vs. Initial)"
-            tag="Derived"
-            value={fmt(k.soh_initial_pct, 1)}
-            unit="%"
-            sub={`Loss ${fmt(k.capacity_fade_initial_Ah, 3)} Ah (${fmt(k.capacity_fade_rate_pct_per_cycle, 2)}%/cycle)`}
-          />
-          <KpiTile
-            label="Battery Health (vs. Rated)"
-            tag="Derived"
-            value={fmt(k.soh_nominal_pct, 1)}
-            unit="%"
-            sub={`Rated 2.00 Ah · End-of-Life ${fmt(q.documented_eol_Ah, 1)} Ah`}
-          />
-          <KpiTile
-            label="Remaining Capacity"
-            tag="Recorded"
-            value={fmt(m.capacity_Ah, 3)}
-            unit="Ah"
-            sub={`Initial capacity ${fmt(m.initial_validated_cap_Ah, 3)} Ah`}
-          />
-          <KpiTile
-            label="Remaining Cycle Charge"
-            tag="Derived"
-            value={fmt(k.soc_cycle_pct, 1)}
-            unit="%"
-            sub="Share of cycle capacity left"
-          />
-          <KpiTile
-            label="Terminal Voltage"
-            tag="Recorded"
-            value={fmt(m.voltage_V, 3)}
-            unit="V"
-            sub={`Mid-cycle snapshot (Cycle ${m.cycle_idx})`}
-          />
-          <KpiTile
-            label="Load Current"
-            tag="Recorded"
-            value={fmt(m.current_A, 3)}
-            unit="A"
-            sub="Negative indicates discharging"
-          />
-          <KpiTile
-            label="Instantaneous Power"
-            tag="Derived"
-            value={fmt(k.actual_power_W, 2)}
-            unit="W"
-            sub={`Cycle avg ${fmt(k.mean_cycle_power_W, 2)} W · ${fmt(k.total_discharge_energy_Wh, 2)} Wh`}
-          />
-          <KpiTile
-            label="Cell Surface Temp"
-            tag="Recorded"
-            value={fmt(m.temperature_degC, 1)}
-            unit="°C"
-            sub={`Cycle peak ${fmt(m.max_cycle_temp_degC, 1)} °C`}
-          />
-          <KpiTile
-            label="Internal Resistance (Re / Rct)"
-            tag="Recorded"
-            value={`${fmt(m.re_mOhm, 1)} / ${fmt(m.rct_mOhm, 1)}`}
-            unit="mΩ"
-            sub={`Growth +${fmt(k.re_growth_pct, 1)}% / +${fmt(k.rct_growth_pct, 1)}% (@ ${fmt(m.imp_ambient_temp_c, 0)}°C)`}
-          />
-          <KpiTile
-            label="Charge / Energy Efficiency"
-            tag="Derived"
-            value={k.coulombic_efficiency_pct !== null ? `${fmt(k.coulombic_efficiency_pct, 1)} / ${fmt(k.energy_efficiency_pct, 1)}` : "—"}
-            unit={k.coulombic_efficiency_pct !== null ? "%" : undefined}
-            sub={k.efficiency_note ?? `Prior charge input ${fmt(k.prior_charge_energy_Wh, 2)} Wh`}
-          />
+      {/* Grouped Pack Overview: Derived vs. Measured & Predicted */}
+      <div className="grid grid-cols-1 gap-3 p-3.5 lg:grid-cols-12">
+        <div className="rounded-[10px] border border-sky-fg/30 bg-sky-bg/40 p-3 lg:col-span-7">
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="inline-flex items-center rounded-[6px] border border-sky-fg/35 bg-sky-bg px-3 py-1 text-[13px] font-extrabold uppercase tracking-[0.06em] text-sky-fg shadow-xs">
+              Derived
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {derivedTiles.map((t) => (
+              <OverviewTile key={t.key} label={t.label} value={t.value} unit={t.unit} onClick={t.onClick} />
+            ))}
+          </div>
         </div>
-      </Card>
-    </section>
+
+        <div className="rounded-[10px] border border-amber-line bg-amber-bg/35 p-3 lg:col-span-5">
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="inline-flex items-center rounded-[6px] border border-amber-line bg-amber-bg px-3 py-1 text-[13px] font-extrabold uppercase tracking-[0.06em] text-amber-fg shadow-xs">
+              Measured &amp; Predicted
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {measuredAndPredictedTiles.map((t) => (
+              <OverviewTile key={t.key} label={t.label} value={t.value} unit={t.unit} onClick={t.onClick} />
+            ))}
+          </div>
+        </div>
+      </div>
+    </Card>
   );
 }

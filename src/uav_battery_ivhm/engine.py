@@ -27,7 +27,6 @@ class IVHMEngine:
         *,
         ecm_params_path: str | Path | None = None,
         soh_model_path: str | Path | None = None,
-        ae_model_path: str | Path | None = None,
         pf_priors_path: str | Path | None = None,
         n_particles: int | None = None,
         enable_profiling: bool = True,
@@ -59,13 +58,6 @@ class IVHMEngine:
             ),
             "SoH hybrid NN checkpoint (soh_hybrid_nn_path)",
         )
-        ae_path = require_artifact(
-            resolve_artifact_path(
-                ae_model_path or art_cfg.get("autoencoder_path", "artifacts/models/autoencoder_anomaly.pt"),
-                self.cfg,
-            ),
-            "anomaly autoencoder checkpoint (autoencoder_path)",
-        )
         pf_path = require_artifact(
             resolve_artifact_path(
                 pf_priors_path or art_cfg.get("particle_filter_path", "artifacts/models/particle_filter_rul.json"),
@@ -94,10 +86,7 @@ class IVHMEngine:
             checkpoint_path=soh_path,
             baseline_rdc_ohm=self.baseline_rdc_ohm,
         )
-        self.anomaly_xai = AnomalyXAIProcessor(
-            cfg=self.cfg,
-            ae_checkpoint_path=ae_path,
-        )
+        self.anomaly_xai = AnomalyXAIProcessor(cfg=self.cfg)
         pf_particles = int(n_particles or mod_cfg.get("particle_filter_n_particles", 800))
         pf_seed = int(mod_cfg.get("particle_filter_seed", 42))
         self.particle_filter = ParticleFilterRUL.from_json(
@@ -119,6 +108,7 @@ class IVHMEngine:
         self._step_idx = 0
         self._last_pf_cycle = 0
         self._last_soh_out: dict[str, Any] | None = None
+        self._last_rul_out: dict[str, Any] | None = None
         self._step_latencies_ms: list[float] = []
         self._stage_latencies_ms: dict[str, list[float]] = {
             "features_ms": [],
@@ -137,6 +127,7 @@ class IVHMEngine:
         self._step_idx = 0
         self._last_pf_cycle = 0
         self._last_soh_out = None
+        self._last_rul_out = None
         self._step_latencies_ms.clear()
         for lst in self._stage_latencies_ms.values():
             lst.clear()
@@ -162,12 +153,10 @@ class IVHMEngine:
         dv_mv: float,
         dt_c: float,
         status: str,
-        ae_ratio: float,
     ) -> float:
         score = float(np.clip(soh_pct, 0.0, 100.0))
         score -= min(18.0, max(0.0, (dv_mv - 30.0) * 0.08))
         score -= min(15.0, max(0.0, (dt_c - 3.0) * 1.1))
-        score -= min(15.0, max(0.0, (ae_ratio - 1.0) * 8.0))
         if status == "red":
             score = min(score, 49.0)
         elif status == "amber":
@@ -217,8 +206,9 @@ class IVHMEngine:
         )
         t_soh1 = time.perf_counter_ns()
 
-        # 4. Particle Filter RUL (update on cycle transitions or initial step)
+        # 4. Particle Filter RUL (update and re-project only on cycle transitions or first frame)
         t_pf0 = time.perf_counter_ns()
+        pf_updated = False
         if daq_frame.cycle_idx > self._last_pf_cycle:
             if self._step_idx == 1:
                 reg = _regime_from_temp(daq_frame.ambient_temp_c)
@@ -235,8 +225,11 @@ class IVHMEngine:
                 observed_resistance_ratio=float(soh_out["rdc_ratio_vs_baseline"]),
             )
             self._last_pf_cycle = daq_frame.cycle_idx
+            pf_updated = True
         self._last_soh_out = soh_out
-        rul_out = self.particle_filter.predict_rul(eol_soh_pct=self.eol_soh_pct)
+        if pf_updated or self._last_rul_out is None:
+            self._last_rul_out = self.particle_filter.predict_rul(eol_soh_pct=self.eol_soh_pct)
+        rul_out = self._last_rul_out
         t_pf1 = time.perf_counter_ns()
 
         # 5. 3-Layer Anomaly & XAI Attribution
@@ -270,7 +263,6 @@ class IVHMEngine:
         # Build per-cell diagnostics list
         n_cells = len(daq_frame.cell_voltages_v)
         n_temps = len(daq_frame.cell_temps_c)
-        ae_cell_mses = anom_out["autoencoder"]["per_cell_mse"]
         thr_cfg = self.cfg.get("thresholds", {})
         cells_payload: list[dict[str, Any]] = []
         for idx in range(n_cells):
@@ -307,18 +299,15 @@ class IVHMEngine:
                     "rdc_growth_pct": feats.rdc_growth_pct_per_cell[idx],
                     "balancing": bal_on,
                     "bal_duty_cycle_pct": feats.bal_duty_cycle_pct[idx],
-                    "ae_mse": ae_cell_mses[idx] if idx < len(ae_cell_mses) else 0.0,
                     "status": c_status,
                 }
             )
 
-        ae_ratio = float(anom_out["autoencoder"].get("anomaly_score_ratio", 0.0))
         health_score = self._compute_health_score(
             soh_pct=float(soh_out["soh_combined_pct"]),
             dv_mv=feats.dv_imbalance_mv,
             dt_c=feats.dt_pack_c,
             status=anom_out["status"],
-            ae_ratio=ae_ratio,
         )
 
         return {
@@ -367,7 +356,6 @@ class IVHMEngine:
             "cells": cells_payload,
             "soh": soh_out,
             "rul": rul_out,
-            "autoencoder_xai": anom_out["autoencoder"],
             "timing_ms": {
                 "total_step_ms": round(total_ms, 4),
                 "features_ms": round(features_ms, 4),

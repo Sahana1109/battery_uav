@@ -52,6 +52,10 @@ def test_nasa_api_end_to_end() -> None:
         assert pred["soh_forecast"]["available"] is True
         assert pred["capacity_forecast"]["available"] is True
         assert pred["operational_forecast"]["available"] is True
+        assert len(pred["soh_forecast"]["shap_explanation"]["all_factors"]) > 0
+        assert len(pred["operational_forecast"]["current"]["shap"]["all_factors"]) > 0
+        assert len(pred["operational_forecast"]["energy"]["shap"]["all_factors"]) > 0
+        assert len(pred["anomaly"]["shap_explanation"]["all_factors"]) > 0
         assert len(pred["operational_trajectory"]) > 0
         assert all(sec["validation"]["valid"] for sec in pred["intelligence_brief"]["sections"].values())
 
@@ -88,6 +92,52 @@ def test_nasa_api_end_to_end() -> None:
             assert r_ex.status_code == 200
             assert all(sec["validation"]["valid"] for sec in r_ex.json()["intelligence_brief"]["sections"].values())
 
-        # 8. Error handling (unknown battery -> 404, invalid horizon -> 422)
+        # 8. Real-Time & Replay DAQ Endpoints + Exportable Fault Log
+        r_dq0 = client.get("/api/daq/state")
+        assert r_dq0.status_code == 200
+        assert r_dq0.json()["source_mode"] == "disconnected"
+        assert r_dq0.json()["is_live_hardware"] is False
+
+        # Ingest live telemetry packets (including an undervoltage fault to trigger fault log)
+        r_ing1 = client.post("/api/daq/ingest", json={
+            "timestamp_s": 0.1, "Ipack": 3.0,
+            "Vc1": 3.85, "Vc2": 3.84, "Vc3": 3.85, "Vc4": 3.86,
+            "Tc1": 26.0, "Tc2": 26.1, "Tfet": 31.0,
+        })
+        assert r_ing1.status_code == 200
+        assert r_ing1.json()["is_live_hardware"] is True
+        assert r_ing1.json()["health_state"]["go_nogo"] == "GO"
+
+        r_ing2 = client.post("/api/daq/ingest", json={
+            "timestamp_s": 0.2, "Ipack": 4.0,
+            "Vc1": 2.75, "Vc2": 3.84, "Vc3": 3.85, "Vc4": 3.86,
+            "Tc1": 26.5, "Tc2": 26.1, "Tfet": 32.0,
+        })
+        assert r_ing2.status_code == 200
+        st2 = r_ing2.json()
+        assert st2["health_state"]["status"] == "red"
+        assert st2["health_state"]["go_nogo"] == "NO-GO"
+        assert len(st2["fault_log"]) >= 1
+
+        r_exp_csv = client.get("/api/daq/fault-log/export", params={"format": "csv"})
+        assert r_exp_csv.status_code == 200
+        assert "NO-GO" in r_exp_csv.text
+
+        r_exp_json = client.get("/api/daq/fault-log/export", params={"format": "json"})
+        assert r_exp_json.status_code == 200
+        assert len(r_exp_json.json()["events"]) >= 1
+
+        # Honest error when requesting unavailable serial hardware port
+        r_bad_hw = client.post("/api/daq/start", json={"mode": "live", "transport": "serial", "port": "COM999"})
+        assert r_bad_hw.status_code == 400
+
+        # Start replay demo and stop cleanly
+        r_rep = client.post("/api/daq/start", json={"mode": "replay", "replay_speed": 10.0})
+        assert r_rep.status_code == 200
+        assert r_rep.json()["source_mode"] == "replay_demo"
+        assert r_rep.json()["is_live_hardware"] is False
+        assert client.post("/api/daq/stop").status_code == 200
+
+        # 9. Error handling (unknown battery -> 404, invalid horizon -> 422)
         assert client.get("/api/battery/UNKNOWN99/overview").status_code == 404
         assert client.post("/api/battery/predict", json={"battery_id": "B0007", "horizon_cycles": 999}).status_code == 422

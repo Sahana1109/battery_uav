@@ -1,5 +1,5 @@
 """Comprehensive pytest suite for 2RC-ECM, EKF SoC/SoP, Coulomb drift, Hybrid SoH NN,
-Unsupervised Autoencoder XAI, Particle Filter RUL, 4 synthetic faults, and API endpoints.
+SHAP Explainability & Additivity, Particle Filter RUL, 4 synthetic faults, and API endpoints.
 """
 
 from __future__ import annotations
@@ -12,7 +12,13 @@ import torch
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from src.models.autoencoder_anomaly import AutoencoderAnomalyDetector
+from src.evaluation.explainability import (
+    explain_hybrid_soh_nn,
+    explain_isolation_forest_anomaly,
+    explain_single_prediction,
+)
+from src.models.anomaly_model import detect_anomalies
+from src.models.model_registry import ModelRegistry
 from src.models.pack_twin import PackDigitalTwin
 from src.models.particle_filter_rul import ParticleFilterRUL
 from src.models.soh_hybrid_nn import HYBRID_HI_FEATURES, predict_hybrid_soh_sequence
@@ -20,11 +26,8 @@ from src.physics.ekf_estimator import EKFSoCEstimator, TwoRCECM
 from src.utils.config import load_config, resolve_path
 from tests.fault_injector import (
     SYNTHETIC_FAULTS,
-    inject_accelerated_fade,
     inject_coulomb_drift,
     inject_fault_into_pack,
-    inject_resistance_surge,
-    inject_thermal_excursion,
 )
 
 
@@ -110,27 +113,50 @@ def test_hybrid_soh_nn_checkpoint_and_loco_cv() -> None:
     assert abs(pred_soh - true_soh) < 10.0
 
 
-def test_autoencoder_unsupervised_p99_and_xai() -> None:
+def test_shap_additivity_and_anomaly_preservation() -> None:
     cfg = load_config()
-    ae_path = resolve_path(cfg["paths"]["autoencoder_path"])
-    assert ae_path.exists(), f"Missing {ae_path}"
+    proc = resolve_path(cfg["paths"]["processed_dir"])
+    cycles = pd.read_parquet(proc / "nasa_cycle_features.parquet")
+    ts_feat = pd.read_parquet(proc / "nasa_ts_forecast_features.parquet")
+    hi_df = pd.read_parquet(proc / "nasa_hybrid_hi_dataset.parquet")
 
-    ckpt = torch.load(ae_path, map_location="cpu", weights_only=False)
-    assert ckpt["threshold_percentile"] == 99.0
-    assert ckpt["threshold_mse_p99"] > 0.0
+    cyc_row = cycles[(cycles["battery_id"] == "B0007") & cycles["is_clean_cycle"]].iloc[-1].to_dict()
+    cyc_row["horizon_cycles"] = 10
+    ts_row = ts_feat[ts_feat["battery_id"] == "B0007"].iloc[100].to_dict()
 
-    ts = pd.read_parquet(resolve_path(cfg["paths"]["processed_dir"]) / "nasa_discharge_timeseries.parquet")
-    healthy_df = ts[(ts["battery_id"] == "B0007") & (ts["cycle_idx"] == 5)].sort_values("Time").reset_index(drop=True)
+    reg = ModelRegistry()
+    for key, row_in in [
+        ("soh", cyc_row),
+        ("capacity", cyc_row),
+        ("rul", cyc_row),
+        ("voltage", ts_row),
+        ("current", ts_row),
+        ("power", ts_row),
+        ("energy", ts_row),
+        ("temperature", ts_row),
+    ]:
+        art = reg.load(key)
+        res = explain_single_prediction(art, row_in, top_k=6)
+        assert res["additivity_diff"] < 1e-3, f"Additivity failed for {key}: {res}"
+        assert len(res["all_factors"]) == len(art["feature_cols"])
 
-    detector = AutoencoderAnomalyDetector(checkpoint_path=ae_path)
-    clean_res = detector.score_telemetry(healthy_df)
-    assert clean_res["is_anomalous"] is False
+    # IsolationForest anomaly preservation + SHAP KernelExplainer additivity
+    anom_art = reg.load("anomaly")
+    anom_out = detect_anomalies(cyc_row, anom_art)
+    assert "statistical_anomaly_score" in anom_out
+    anom_shap = explain_isolation_forest_anomaly(anom_art, cyc_row, top_k=8)
+    assert anom_shap["additivity_diff"] < 1e-4
 
-    # Inject thermal fault and verify XAI points to thermal channel
-    therm_df = inject_thermal_excursion(healthy_df, peak_delta_c=22.0)
-    therm_res = detector.score_telemetry(therm_df)
-    assert therm_res["is_anomalous"] is True
-    assert therm_res["top_faulty_channel"] in {"temp_above_ambient_degC", "temp_degC", "dT_dt_degC_per_s"}
+    # Verify deterministic thermal fault still triggers non-autoencoder anomaly pipeline
+    hot_row = dict(cyc_row, max_temp_degC=62.0)
+    hot_out = detect_anomalies(hot_row, anom_art)
+    assert hot_out["overall_category"] == "Confirmed Engineering Fault"
+
+    # HybridSoHTCN GradientExplainer SHAP
+    b0007_seq = hi_df[(hi_df["battery_id"] == "B0007") & (hi_df["cycle_idx"] <= 20)].sort_values("cycle_idx")
+    nn_shap = explain_hybrid_soh_nn(b0007_seq[HYBRID_HI_FEATURES])
+    assert len(nn_shap["top_factors"]) > 0
+    assert nn_shap["additivity_diff"] < 2.0
 
 
 def test_particle_filter_rul_800_particles() -> None:
@@ -170,7 +196,7 @@ def test_fault_injector_all_4_synthetic_faults() -> None:
 
     twin = PackDigitalTwin()
     nominal = twin.evaluate_pack(ts_map, cyc_map, n_particles=600)
-    assert nominal["autoencoder_pack_xai"]["pack_anomalous"] is False
+    assert nominal["pack_shap_attribution"]["available"] is True
     assert nominal["coulomb_drift_cells"] == []
 
     # Fault 1: Coulomb drift
@@ -182,25 +208,22 @@ def test_fault_injector_all_4_synthetic_faults() -> None:
     # Fault 2: Resistance surge / voltage sag
     ts_f2, cyc_f2, _ = inject_fault_into_pack(ts_map, cyc_map, "resistance_surge", target_cell="C4")
     res_f2 = twin.evaluate_pack(ts_f2, cyc_f2, n_particles=600)
-    assert res_f2["autoencoder_pack_xai"]["pack_anomalous"] is True
-    assert res_f2["autoencoder_pack_xai"]["faulty_cell_id"] == "C4"
-    assert res_f2["autoencoder_pack_xai"]["faulty_sensor_channel"] in {"voltage_V", "dv_dt_V_per_s"}
     assert res_f2["cells"]["C4"]["ecm_ekf"]["mean_abs_innovation_mV"] > nominal["cells"]["C4"]["ecm_ekf"]["mean_abs_innovation_mV"]
     assert res_f2["pack_voltage_imbalance_mv"] >= 200.0
+    assert any(a["code"] == "PACK_IMBALANCE_RED" for a in res_f2["pack_alerts"])
 
     # Fault 3: Thermal excursion
     ts_f3, cyc_f3, _ = inject_fault_into_pack(ts_map, cyc_map, "thermal_excursion", target_cell="C4")
     res_f3 = twin.evaluate_pack(ts_f3, cyc_f3, n_particles=600)
-    assert res_f3["autoencoder_pack_xai"]["pack_anomalous"] is True
-    assert res_f3["autoencoder_pack_xai"]["faulty_cell_id"] == "C4"
-    assert res_f3["autoencoder_pack_xai"]["faulty_sensor_channel"] in {"temp_above_ambient_degC", "temp_degC", "dT_dt_degC_per_s"}
     assert res_f3["pack_thermal_gradient_c"] >= 12.0
+    assert any(a["code"] == "PACK_THERMAL_GRADIENT_RED" for a in res_f3["pack_alerts"])
 
     # Fault 4: Accelerated capacity fade
     ts_f4, cyc_f4, _ = inject_fault_into_pack(ts_map, cyc_map, "accelerated_fade", target_cell="C4")
     res_f4 = twin.evaluate_pack(ts_f4, cyc_f4, n_particles=600)
     assert res_f4["cells"]["C4"]["particle_filter_rul"]["rul_median_cycles"] < nominal["cells"]["C4"]["particle_filter_rul"]["rul_median_cycles"]
     assert any(a["code"] == "PACK_RUL_CRITICAL" for a in res_f4["pack_alerts"])
+    assert res_f4["pack_shap_attribution"]["focus_cell_id"] == "C4"
 
 
 def test_pack_and_physics_api_endpoints() -> None:
@@ -211,14 +234,16 @@ def test_pack_and_physics_api_endpoints() -> None:
         assert phys["available"] is True
         assert "ecm_ekf" in phys
         assert "hybrid_soh_nn_pct" in phys
-        assert "autoencoder_xai" in phys
+        assert "hybrid_soh_shap" in phys
+        assert "autoencoder_xai" not in phys
         assert "particle_filter_rul" in phys
 
         r_nom = client.post("/api/pack/evaluate", json={"fault_type": "nominal", "target_cell": "C4", "n_particles": 600, "battery_id": "B0007", "cycle_idx": 50})
         assert r_nom.status_code == 200
         nom = r_nom.json()
         assert nom["pack_cells_count"] == 4
-        assert nom["autoencoder_pack_xai"]["pack_anomalous"] is False
+        assert "autoencoder_pack_xai" not in nom
+        assert nom["pack_shap_attribution"]["available"] is True
         assert nom["quarantine_notice"] is None
         assert nom["pack_telemetry_frames"][-1]["status"] != "red"
 
@@ -229,5 +254,5 @@ def test_pack_and_physics_api_endpoints() -> None:
         r_fault = client.post("/api/pack/evaluate", json={"fault_type": "thermal_excursion", "target_cell": "C4", "n_particles": 600, "battery_id": "B0007", "cycle_idx": 50})
         assert r_fault.status_code == 200
         flt = r_fault.json()
-        assert flt["autoencoder_pack_xai"]["pack_anomalous"] is True
-        assert flt["autoencoder_pack_xai"]["faulty_cell_id"] == "C4"
+        assert flt["pack_thermal_gradient_c"] >= 12.0
+        assert any(a["code"] == "PACK_THERMAL_GRADIENT_RED" for a in flt["pack_alerts"])

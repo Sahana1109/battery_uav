@@ -1,74 +1,81 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { RefreshCw, WifiOff } from "lucide-react";
+import { cx } from "@/lib/ui";
 import {
   API_BASE,
   getBatteries,
   getBatteryHistory,
   getBatteryOverview,
   getBatteryPhysics,
+  getDaqState,
   getHealth,
   getModelPerformance,
   predictBattery,
+  stopDaqStream,
 } from "@/lib/api";
 import type {
   BatteryHistoryResponse,
   BatteryListItem,
   BatteryOverviewResponse,
   BatteryPhysicsResponse,
+  DaqStatusResponse,
   ModelPerformanceResponse,
+  PackEvaluateResponse,
   PredictionResponse,
 } from "@/lib/types";
-import { AutoencoderXaiAndPackPanel } from "@/components/AutoencoderXaiAndPackPanel";
-import { BatteryComparison } from "@/components/BatteryComparison";
 import { BatteryOverview } from "@/components/BatteryOverview";
+import { CellDetailDrawer } from "@/components/CellDetailDrawer";
 import { CellHealthGrid } from "@/components/CellHealthGrid";
+import { ChatbotDrawer } from "@/components/ChatbotDrawer";
 import { ControlBar } from "@/components/ControlBar";
-import { DegradationCharts } from "@/components/DegradationCharts";
-import { DiagnosticsPanel } from "@/components/DiagnosticsPanel";
-import { Footer } from "@/components/Footer";
-import { Header, type View } from "@/components/Header";
-import { HealthForecastGrid } from "@/components/HealthForecastGrid";
+import { Header } from "@/components/Header";
 import { InspectionReport } from "@/components/InspectionReport";
-import { MaintenancePanel } from "@/components/MaintenancePanel";
-import { MissionReadiness } from "@/components/MissionReadiness";
-import { ModelPerformance } from "@/components/ModelPerformance";
-import { NlpIntelligence } from "@/components/NlpIntelligence";
-import { OperationalForecasts } from "@/components/OperationalForecasts";
-import { PackMatrixView } from "@/components/PackMatrixView";
-import { PhysicsAndPrognosticsPanel } from "@/components/PhysicsAndPrognosticsPanel";
+import { type FaultLogEntry, PackMatrixView } from "@/components/PackMatrixView";
 
 const RETRY_MS = 3000;
 
+const MemoControlBar = memo(ControlBar);
+const MemoBatteryOverview = memo(BatteryOverview);
+const MemoCellHealthGrid = memo(CellHealthGrid);
+const MemoCellDetailDrawer = memo(CellDetailDrawer);
+const MemoPackMatrixView = memo(PackMatrixView);
+const MemoChatbotDrawer = memo(ChatbotDrawer);
+const MemoInspectionReport = memo(InspectionReport);
+
 export default function Page() {
-  const [view, setView] = useState<View>("live");
   const [batteries, setBatteries] = useState<BatteryListItem[]>([]);
   const [selectedId, setSelectedId] = useState("B0007");
+  const [selectedLiveCellId, setSelectedLiveCellId] = useState<string>("C1");
+  const [detailOpen, setDetailOpen] = useState(false);
+
   const [cycleIdx, setCycleIdx] = useState<number | undefined>(undefined);
   const [playing, setPlaying] = useState(false);
   const [playStep, setPlayStep] = useState(1);
   const [cycleLoading, setCycleLoading] = useState(false);
-  const [horizonCycles, setHorizonCycles] = useState(10);
+  const horizonCycles = 10;
 
   const [overview, setOverview] = useState<BatteryOverviewResponse | null>(null);
   const [history, setHistory] = useState<BatteryHistoryResponse | null>(null);
   const [pred, setPred] = useState<PredictionResponse | null>(null);
   const [physics, setPhysics] = useState<BatteryPhysicsResponse | null>(null);
+  const [pack, setPack] = useState<PackEvaluateResponse | null>(null);
   const [perf, setPerf] = useState<ModelPerformanceResponse | null>(null);
+  const [daq, setDaq] = useState<DaqStatusResponse | null>(null);
+  const [faultLog, setFaultLog] = useState<FaultLogEntry[]>([]);
 
   const [error, setError] = useState<string | null>(null);
-  const [perfError, setPerfError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
-  const [perfTick, setPerfTick] = useState(0);
   const [online, setOnline] = useState(true);
   const [reportTime, setReportTime] = useState<string | null>(null);
 
   useEffect(() => {
     const ctrl = new AbortController();
-    Promise.all([getHealth(ctrl.signal), getBatteries(ctrl.signal)])
-      .then(([, list]) => {
+    Promise.all([getHealth(ctrl.signal), getBatteries(ctrl.signal), getDaqState(ctrl.signal).catch(() => null)])
+      .then(([, list, dq]) => {
         setBatteries(list);
+        if (dq) setDaq(dq);
         setOnline(true);
         setError(null);
         if (list.length > 0 && !list.some((b) => b.battery_id === selectedId)) {
@@ -83,33 +90,84 @@ export default function Page() {
     return () => ctrl.abort();
   }, [retryTick]);
 
+  // Subscribe to SSE real-time DAQ stream whenever an active DAQ session is running
+  useEffect(() => {
+    if (!daq || daq.source_mode === "disconnected") return;
+    const es = new EventSource(`${API_BASE}/api/daq/stream`);
+    es.onmessage = (ev) => {
+      try {
+        const next = JSON.parse(ev.data) as DaqStatusResponse;
+        setDaq(next);
+      } catch {
+        /* ignore malformed frame */
+      }
+    };
+    es.onerror = () => {
+      es.close();
+    };
+    return () => es.close();
+  }, [daq?.source_mode]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getModelPerformance(ctrl.signal)
+      .then((p) => setPerf(p))
+      .catch(() => {
+        /* non-blocking for print report */
+      });
+    return () => ctrl.abort();
+  }, [retryTick]);
+
   useEffect(() => {
     if (!selectedId) return;
     const ctrl = new AbortController();
     setCycleLoading(true);
-    Promise.all([
-      getBatteryOverview(selectedId, cycleIdx, ctrl.signal),
-      getBatteryHistory(selectedId, cycleIdx, ctrl.signal),
-      predictBattery({ battery_id: selectedId, horizon_cycles: horizonCycles, cycle_idx: cycleIdx }, ctrl.signal),
-      getBatteryPhysics(selectedId, cycleIdx, ctrl.signal).catch(() => null),
-    ])
-      .then(([ov, hi, pr, ph]) => {
+    let pending = 4;
+    const done = () => {
+      pending -= 1;
+      if (pending <= 0 && !ctrl.signal.aborted) {
+        setCycleLoading(false);
+      }
+    };
+
+    getBatteryOverview(selectedId, cycleIdx, ctrl.signal)
+      .then((ov) => {
         setOverview(ov);
-        setHistory(hi);
-        setPred(pr);
-        setPhysics(ph);
         setOnline(true);
         setError(null);
       })
       .catch((e: unknown) => {
-        if (ctrl.signal.aborted) return;
-        setError(e instanceof Error ? e.message : String(e));
+        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
       })
-      .finally(() => {
-        if (!ctrl.signal.aborted) {
-          setCycleLoading(false);
-        }
-      });
+      .finally(done);
+
+    getBatteryHistory(selectedId, cycleIdx, ctrl.signal)
+      .then((hi) => {
+        setHistory(hi);
+      })
+      .catch((e: unknown) => {
+        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(done);
+
+    predictBattery({ battery_id: selectedId, horizon_cycles: horizonCycles, cycle_idx: cycleIdx }, ctrl.signal)
+      .then((pr) => {
+        setPred(pr);
+      })
+      .catch((e: unknown) => {
+        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(done);
+
+    getBatteryPhysics(selectedId, cycleIdx, ctrl.signal)
+      .then((ph) => {
+        setPhysics(ph);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setPhysics(null);
+      })
+      .finally(done);
+
     return () => ctrl.abort();
   }, [selectedId, cycleIdx, horizonCycles, retryTick]);
 
@@ -119,20 +177,6 @@ export default function Page() {
     return () => clearTimeout(t);
   }, [error, retryTick]);
 
-  useEffect(() => {
-    if (view !== "models") return;
-    const ctrl = new AbortController();
-    getModelPerformance(ctrl.signal)
-      .then((p) => {
-        setPerf(p);
-        setPerfError(null);
-      })
-      .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) setPerfError(e instanceof Error ? e.message : String(e));
-      });
-    return () => ctrl.abort();
-  }, [view, perfTick]);
-
   const exportReport = useCallback(() => {
     setReportTime(new Date().toLocaleString());
     setTimeout(() => window.print(), 80);
@@ -141,7 +185,6 @@ export default function Page() {
   const currentBatteryMeta = batteries.find((b) => b.battery_id === selectedId);
   const maxCycle = overview?.direct_measurements.total_valid_cycles ?? currentBatteryMeta?.valid_cycles ?? 100;
 
-  // Wait for the current cycle API frame to finish rendering before scheduling the next frame.
   useEffect(() => {
     if (!playing || cycleLoading) return;
     const cur = cycleIdx ?? maxCycle;
@@ -167,15 +210,74 @@ export default function Page() {
     setPlaying(true);
   }, [playing, cycleIdx, maxCycle]);
 
+  const handleSelectNasaCell = useCallback((id: string) => {
+    setPlaying(false);
+    setSelectedId(id);
+    setCycleIdx(undefined);
+  }, []);
+
+  const liveActive = Boolean(daq?.health_state && daq.source_mode !== "disconnected");
+  const liveState = liveActive ? daq?.health_state ?? null : null;
+
+  const handleMatrixCellClick = useCallback(
+    (cellId: string) => {
+      if (liveState) {
+        setSelectedLiveCellId(cellId);
+      } else {
+        handleSelectNasaCell(cellId);
+      }
+      setDetailOpen(true);
+    },
+    [liveState, handleSelectNasaCell],
+  );
+
+  const handleStopDaq = useCallback(async () => {
+    const res = await stopDaqStream();
+    setDaq(res);
+  }, []);
+
+  const handleFaultEntries = useCallback((entries: FaultLogEntry[]) => {
+    setFaultLog((prev) => {
+      const logged = new Set(prev.map((r) => r.id));
+      const fresh = entries.filter((r) => !logged.has(r.id));
+      return fresh.length ? [...fresh, ...prev].slice(0, 200) : prev;
+    });
+  }, []);
+
+  const handleClearFaultLog = useCallback(() => {
+    setFaultLog([]);
+  }, []);
+
+  useEffect(() => {
+    if (!detailOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDetailOpen(false);
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [detailOpen]);
+
+  const activeMatrixCellId = liveState ? selectedLiveCellId : selectedId;
+  const activeOverview = overview?.battery_id === selectedId ? overview : null;
+  const activeHistory = history?.battery_id === selectedId ? history : null;
+  const activePred = pred?.battery_id === selectedId ? pred : null;
+  const activePhysics = physics?.battery_id === selectedId ? physics : null;
+
   return (
     <>
-      <main className="mx-auto flex w-full max-w-[1680px] flex-col gap-3 px-4 py-4 sm:px-6 print:hidden">
-        <Header
-          view={view}
-          onView={setView}
-          maintStatus={pred?.maintenance.status ?? null}
-          online={online}
-        />
+      <main
+        className={cx(
+          "mx-auto flex w-full max-w-[1680px] flex-col gap-4 px-4 py-4 sm:px-6 print:hidden transition-all duration-200",
+          detailOpen && "pointer-events-none select-none blur-[3px] brightness-95",
+        )}
+        aria-hidden={detailOpen || undefined}
+      >
+        <Header maintStatus={pred?.maintenance.status ?? null} online={online} />
 
         {error ? (
           <div role="alert" className="card flex flex-wrap items-center gap-3 border-coral-line bg-coral-bg px-4 py-3 text-sm text-coral-fg">
@@ -194,98 +296,112 @@ export default function Page() {
           </div>
         ) : null}
 
-        {view === "live" ? (
-          <>
-            <ControlBar
-              batteries={batteries}
-              selectedId={selectedId}
-              onSelectId={(id) => {
-                setPlaying(false);
-                setSelectedId(id);
-                setCycleIdx(undefined);
-              }}
-              cycleIdx={cycleIdx ?? null}
-              maxCycle={maxCycle}
-              onCycleIdx={(c) => {
-                setPlaying(false);
-                setCycleIdx(c);
-              }}
-              playing={playing}
-              onTogglePlay={togglePlay}
-              playStep={playStep}
-              onPlayStep={setPlayStep}
-              horizonCycles={horizonCycles}
-              onHorizonCycles={setHorizonCycles}
-              onExport={exportReport}
-            />
-            <BatteryOverview overview={overview} />
-            <CellHealthGrid
-              batteries={batteries}
-              selectedId={selectedId}
-              onSelect={(id) => {
-                setPlaying(false);
-                setSelectedId(id);
-                setCycleIdx(undefined);
-              }}
-            />
-            <HealthForecastGrid pred={pred} />
-            <PhysicsAndPrognosticsPanel physics={physics} />
-            <OperationalForecasts pred={pred} />
-            <DegradationCharts history={history} selectedCycle={overview?.selected_cycle_idx ?? cycleIdx ?? null} />
-            <AutoencoderXaiAndPackPanel
-              physics={physics}
-              batteryId={selectedId}
-              cycleIdx={overview?.selected_cycle_idx ?? cycleIdx}
-            />
-            <DiagnosticsPanel pred={pred} />
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-              <MaintenancePanel pred={pred} />
-              <MissionReadiness overview={overview} pred={pred} />
-            </div>
-            <NlpIntelligence pred={pred} />
-          </>
-        ) : view === "pack" ? (
-          <PackMatrixView
+        {/* VIEW 1: PACK OVERVIEW */}
+        <section id="section-overview" className="flex flex-col gap-3 scroll-mt-4">
+          <MemoControlBar
             batteries={batteries}
             selectedId={selectedId}
-            onSelectId={(id) => {
-              setPlaying(false);
-              setSelectedId(id);
-              setCycleIdx(undefined);
-            }}
-            cycleIdx={cycleIdx ?? overview?.selected_cycle_idx}
+            onSelectId={handleSelectNasaCell}
+            cycleIdx={cycleIdx ?? null}
             maxCycle={maxCycle}
             onCycleIdx={(c) => {
               setPlaying(false);
               setCycleIdx(c);
             }}
+            playing={playing}
+            onTogglePlay={togglePlay}
+            playStep={playStep}
+            onPlayStep={setPlayStep}
+            onExport={exportReport}
           />
-        ) : view === "compare" ? (
-          <BatteryComparison
+          <MemoBatteryOverview
+            overview={activeOverview}
+            pred={activePred}
+            physics={activePhysics}
+            pack={pack}
+            daq={daq}
+            onSelectWeakestCell={(cid) => {
+              if (liveState && cid.startsWith("C")) {
+                setSelectedLiveCellId(cid);
+                setDetailOpen(true);
+              } else if (pack?.pack_cell_mapping?.[cid]) {
+                handleSelectNasaCell(pack.pack_cell_mapping[cid]);
+                setDetailOpen(true);
+              } else if (batteries.some((b) => b.battery_id === cid)) {
+                handleSelectNasaCell(cid);
+                setDetailOpen(true);
+              }
+            }}
+          />
+        </section>
+
+        {/* VIEW 2: INTERACTIVE BATTERY CELL MATRIX (PRIMARY HUB) */}
+        <section id="section-matrix" className="flex flex-col gap-3 scroll-mt-4">
+          <MemoCellHealthGrid
+            batteries={batteries}
+            liveState={liveState}
+            selectedCellId={activeMatrixCellId}
+            detailOpen={detailOpen}
+            onSelectCell={handleMatrixCellClick}
+            onShowNasaCells={handleStopDaq}
+          />
+        </section>
+
+        {/* VIEW 4: SIMULATION & EXPORTABLE FAULT LOG */}
+        <section id="section-simulation" className="flex flex-col gap-3 scroll-mt-4">
+          <MemoPackMatrixView
             batteries={batteries}
             selectedId={selectedId}
-            onInspectBattery={(id) => {
+            onSelectId={handleSelectNasaCell}
+            cycleIdx={cycleIdx}
+            maxCycle={maxCycle}
+            onCycleIdx={(c) => {
               setPlaying(false);
-              setSelectedId(id);
-              setCycleIdx(undefined);
-              setView("live");
+              setCycleIdx(c);
             }}
+            onPackEvaluated={setPack}
+            onFaultEntries={handleFaultEntries}
           />
-        ) : (
-          <ModelPerformance
-            perf={perf}
-            error={perfError}
-            onRetry={() => {
-              setPerfError(null);
-              setPerfTick((n) => n + 1);
-            }}
-          />
-        )}
-
-        <Footer />
+        </section>
       </main>
 
-      <InspectionReport overview={overview} pred={pred} generatedAt={reportTime} />
+      {detailOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Cell details and diagnostics for ${activeMatrixCellId}`}
+          onClick={() => setDetailOpen(false)}
+          className="fixed inset-0 z-40 overflow-y-auto bg-ink/25 p-3 backdrop-blur-[2px] sm:p-6 print:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mx-auto w-full max-w-[1520px]"
+          >
+            <MemoCellDetailDrawer
+              cellId={activeMatrixCellId}
+              liveState={liveState}
+              overview={activeOverview}
+              history={activeHistory}
+              pred={activePred}
+              physics={activePhysics}
+              onClose={() => setDetailOpen(false)}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      <MemoChatbotDrawer
+        overview={activeOverview}
+        pred={activePred}
+        physics={activePhysics}
+        pack={pack}
+        batteries={batteries}
+        perf={perf}
+        daq={daq}
+        faultLog={faultLog}
+        onClearFaultLog={handleClearFaultLog}
+      />
+      <MemoInspectionReport overview={activeOverview} pred={activePred} perf={perf} generatedAt={reportTime} />
     </>
   );
 }

@@ -5,17 +5,26 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
 from backend.db.models import PredictionHistory
-from backend.schemas.api_schemas import ExplanationRequest, PackEvaluateRequest, PredictCycleRequest
+from backend.schemas.api_schemas import (
+    DaqIngestRequest,
+    DaqStartRequest,
+    ExplanationRequest,
+    PackEvaluateRequest,
+    PredictCycleRequest,
+)
+from backend.services.daq_service import LiveDAQManager
 from backend.services.nasa_service import NasaBatteryService
 from src.nlp.explanation_engine import generate_explanation
 
 
 router = APIRouter(prefix="/api")
 service = NasaBatteryService()
+daq_manager = LiveDAQManager()
 
 
 @router.get("/health")
@@ -144,3 +153,54 @@ def predictions_history(
             for r in rows
         ]
     }
+
+
+@router.get("/daq/state")
+def daq_state() -> dict[str, Any]:
+    return daq_manager.get_state()
+
+
+@router.post("/daq/start")
+def daq_start(req: DaqStartRequest) -> dict[str, Any]:
+    try:
+        return daq_manager.start(
+            mode=req.mode,
+            transport=req.transport,
+            host=req.host,
+            udp_port=req.udp_port,
+            port=req.port,
+            baudrate=req.baudrate,
+            can_channel=req.can_channel,
+            file_path=req.file_path,
+            replay_speed=req.replay_speed,
+        )
+    except (ValueError, FileNotFoundError, ImportError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/daq/stop")
+def daq_stop() -> dict[str, Any]:
+    return daq_manager.stop()
+
+
+@router.post("/daq/ingest")
+def daq_ingest(req: DaqIngestRequest) -> dict[str, Any]:
+    try:
+        return daq_manager.push_live_packet(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/daq/stream")
+async def daq_stream() -> StreamingResponse:
+    return StreamingResponse(daq_manager.sse_events(), media_type="text/event-stream")
+
+
+@router.get("/daq/fault-log/export")
+def daq_fault_log_export(format: str = Query(default="json", pattern="^(json|csv)$")) -> Response:
+    payload, media_type = daq_manager.export_fault_log(fmt=format)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename=uav_ivhm_fault_log.{format}"},
+    )

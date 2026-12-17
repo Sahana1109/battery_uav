@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import threading
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.db.database import SessionLocal, init_db
-from backend.routes.api import router, service
+from backend.routes.api import daq_manager, router, service
 
 
 @asynccontextmanager
@@ -19,7 +20,25 @@ async def lifespan(_: FastAPI):
         service.seed_database(db)
     finally:
         db.close()
-    yield
+
+    stop_warmup = threading.Event()
+
+    def _bg_warmup() -> None:
+        if stop_warmup.is_set():
+            return
+        try:
+            service.warm_up(SessionLocal, stop_event=stop_warmup)
+        except Exception:
+            pass
+
+    warmup_thread = threading.Thread(target=_bg_warmup, daemon=True, name="ivhm-warmup")
+    warmup_thread.start()
+    try:
+        yield
+    finally:
+        stop_warmup.set()
+        daq_manager.stop()
+        warmup_thread.join(timeout=0.5)
 
 
 app = FastAPI(

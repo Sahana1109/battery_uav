@@ -16,7 +16,6 @@ pack:
 artifacts:
   ecm_params_path: "artifacts/models/ecm_params.json"
   soh_hybrid_nn_path: "artifacts/models/soh_hybrid_nn.pt"
-  autoencoder_path: "artifacts/models/autoencoder_anomaly.pt"
   particle_filter_path: "artifacts/models/particle_filter_rul.json"
 
 daq:

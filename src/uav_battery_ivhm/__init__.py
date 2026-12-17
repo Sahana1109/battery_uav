@@ -1,6 +1,6 @@
 """Installable UAV Li-Ion Battery IVHM Package (uav_battery_ivhm)."""
 
-from uav_battery_ivhm.anomaly_xai import AnomalyXAIProcessor, MultiSensorAutoencoder
+from uav_battery_ivhm.anomaly_xai import AnomalyXAIProcessor
 from uav_battery_ivhm.daq_reader import DAQFrame, DAQReader, decode_fault_reg
 from uav_battery_ivhm.engine import IVHMEngine
 from uav_battery_ivhm.feature_extractor import ExtractedFeatures, FeatureExtractor
@@ -23,7 +23,6 @@ __all__ = [
     "PackEKFManager",
     "HybridSoHTCN",
     "HybridSoHPredictor",
-    "MultiSensorAutoencoder",
     "AnomalyXAIProcessor",
     "ParticleFilterRUL",
     "IVHMEngine",

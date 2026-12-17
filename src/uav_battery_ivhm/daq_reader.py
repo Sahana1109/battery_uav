@@ -252,6 +252,10 @@ class DAQReader:
         """Return frames currently retained in the 5-10 s ring buffer."""
         return list(self._ring_buffer)
 
+    def ring_buffer_len(self) -> int:
+        """Return count of frames in the ring buffer without copying the deque."""
+        return len(self._ring_buffer)
+
     def _append_ring_buffer(self, frame: DAQFrame) -> None:
         self._ring_buffer.append(frame)
         cutoff = frame.timestamp_s - self.ring_buffer_seconds

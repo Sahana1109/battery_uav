@@ -1,12 +1,17 @@
 """NASA SHAP Explainability & Evaluation Figure Generation.
 
-Computes global and local SHAP explanations for selected NASA tree-based pipelines.
+Computes global and local SHAP explanations for NASA tree-based pipelines
+(`TreeExplainer`), `IsolationForest` anomaly decision scores (`KernelExplainer`),
+and the PyTorch `HybridSoHTCN` model (`GradientExplainer`).
 Distinguishes learned statistical feature contributions from physical causation.
 """
 
 from __future__ import annotations
 
 import json
+import threading
+import warnings
+from pathlib import Path
 from typing import Any
 
 import joblib
@@ -20,14 +25,45 @@ import shap
 from src.utils.config import load_config, resolve_path
 
 
-def _extract_tree_model_and_transformed_X(artifact: dict[str, Any], df: pd.DataFrame) -> tuple[Any, pd.DataFrame]:
-    """Run imputer step from Pipeline and return inner tree estimator + imputed DataFrame."""
+_CACHE_LOCK = threading.RLock()
+_KERNEL_SHAP_LOCK = threading.Lock()
+_NN_SHAP_LOCK = threading.Lock()
+_TREE_EXPLAINER_CACHE: dict[int, shap.TreeExplainer] = {}
+_ANOMALY_EXPLAINER_CACHE: dict[int, tuple[shap.KernelExplainer, list[str], Any, Any]] = {}
+_HYBRID_NN_CACHE: dict[str, tuple[Any, Any, list[str], int, np.ndarray, np.ndarray, float]] = {}
+
+
+def _extract_tree_model_and_transformed_X(artifact: dict[str, Any], df: pd.DataFrame) -> tuple[Any, np.ndarray]:
+    """Run imputer step from Pipeline and return inner tree estimator + imputed numpy array."""
     pipe = artifact["pipeline"]
     feature_cols = artifact["feature_cols"]
     imputer = pipe.named_steps["imputer"]
     model = pipe.named_steps["model"]
-    X_imp = pd.DataFrame(imputer.transform(df[feature_cols]), columns=feature_cols, index=df.index)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        X_imp = np.asarray(imputer.transform(df[feature_cols]), dtype=float)
     return model, X_imp
+
+
+def _build_factor_list(
+    feature_cols: list[str],
+    feature_values: np.ndarray,
+    shap_values: np.ndarray,
+) -> list[dict[str, Any]]:
+    order = np.argsort(np.abs(shap_values))[::-1]
+    factors: list[dict[str, Any]] = []
+    for idx in order:
+        col = feature_cols[int(idx)]
+        sv = float(shap_values[int(idx)])
+        fv = float(feature_values[int(idx)])
+        factors.append({
+            "feature": col,
+            "feature_value": round(fv, 4),
+            "shap_contribution": round(sv, 6),
+            "direction": "increases_prediction" if sv >= 0 else "decreases_prediction",
+            "attribution_note": "model_contribution_not_proven_causation",
+        })
+    return factors
 
 
 def explain_single_prediction(
@@ -35,36 +71,240 @@ def explain_single_prediction(
     features: dict[str, Any],
     top_k: int = 6,
 ) -> dict[str, Any]:
-    """Compute local SHAP contributions for one prediction instance."""
+    """Compute exact local SHAP contributions for one tree-based prediction instance."""
     feature_cols = artifact["feature_cols"]
-    row_df = pd.DataFrame([{c: features.get(c, np.nan) for c in feature_cols}], columns=feature_cols)
+    row_vals = [features.get(c, np.nan) for c in feature_cols]
+    row_df = pd.DataFrame([row_vals], columns=feature_cols)
     model, X_imp = _extract_tree_model_and_transformed_X(artifact, row_df)
 
-    explainer = shap.TreeExplainer(model)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        model_pred = float(model.predict(X_imp)[0])
+
+    cache_key = id(model)
+    with _CACHE_LOCK:
+        explainer = _TREE_EXPLAINER_CACHE.get(cache_key)
+        if explainer is None:
+            explainer = shap.TreeExplainer(model)
+            _TREE_EXPLAINER_CACHE[cache_key] = explainer
+
     shap_vals = explainer.shap_values(X_imp)
     if isinstance(shap_vals, list):
         shap_vals = shap_vals[0]
     vals = np.asarray(shap_vals, dtype=float).ravel()
     base_val = float(np.atleast_1d(explainer.expected_value)[0])
+    shap_sum = float(np.sum(vals))
+    additivity_diff = abs((base_val + shap_sum) - model_pred)
 
-    order = np.argsort(np.abs(vals))[::-1][:top_k]
-    factors = []
-    for idx in order:
-        col = feature_cols[idx]
-        sv = float(vals[idx])
-        fv = float(X_imp.iloc[0, idx])
-        factors.append({
-            "feature": col,
-            "feature_value": round(fv, 4),
-            "shap_contribution": round(sv, 4),
-            "direction": "increases_prediction" if sv >= 0 else "decreases_prediction",
-            "attribution_note": "model_contribution_not_proven_causation",
-        })
+    all_factors = _build_factor_list(feature_cols, X_imp[0], vals)
+    top_factors = all_factors[:top_k]
 
     return {
+        "explainer_type": f"TreeExplainer ({artifact.get('model_name', type(model).__name__)})",
+        "base_value": round(base_val, 6),
+        "prediction_value": round(model_pred, 6),
+        "shap_sum": round(shap_sum, 6),
+        "additivity_diff": float(f"{additivity_diff:.2e}"),
+        "top_factors": top_factors,
+        "all_factors": all_factors,
+        "main_factor": top_factors[0]["feature"] if top_factors else None,
+    }
+
+
+def predict_interval_with_shap(
+    artifact: dict[str, Any],
+    features: dict[str, Any],
+    top_k: int = 6,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run single-pass prediction + conformal interval + exact TreeExplainer SHAP without duplicate imputation."""
+    shap_res = explain_single_prediction(artifact, features, top_k=top_k)
+    pred = float(shap_res["prediction_value"])
+    lo_clip, hi_clip = artifact.get("clip_bounds", (None, None))
+    if lo_clip is not None:
+        pred = max(pred, float(lo_clip))
+    if hi_clip is not None:
+        pred = min(pred, float(hi_clip))
+
+    hw = artifact.get("conformal_half_width")
+    if hw is not None and not pd.isna(hw):
+        lower = pred - float(hw)
+        upper = pred + float(hw)
+        if lo_clip is not None:
+            lower = max(lower, float(lo_clip))
+        if hi_clip is not None:
+            upper = min(upper, float(hi_clip))
+        uncertainty_calibrated = True
+    else:
+        lower, upper, uncertainty_calibrated = None, None, False
+
+    interval_res = {
+        "prediction": round(pred, 4),
+        "lower_bound": round(lower, 4) if lower is not None else None,
+        "upper_bound": round(upper, 4) if upper is not None else None,
+        "uncertainty_calibrated": uncertainty_calibrated,
+        "conformal_alpha": artifact.get("conformal_alpha"),
+        "model_name": artifact.get("model_name"),
+        "model_version": artifact.get("model_version"),
+    }
+    return interval_res, shap_res
+
+
+def explain_isolation_forest_anomaly(
+    artifact: dict[str, Any],
+    features: dict[str, Any],
+    top_k: int = 8,
+) -> dict[str, Any]:
+    """Compute local SHAP contributions for IsolationForest.decision_function using KernelExplainer."""
+    pipe = artifact["pipeline"]
+    feature_cols = list(artifact["feature_cols"])
+    row_df = pd.DataFrame([{c: features.get(c, np.nan) for c in feature_cols}], columns=feature_cols)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        score_pred = float(pipe.decision_function(row_df)[0])
+
+    cache_key = id(pipe)
+    with _CACHE_LOCK:
+        cached = _ANOMALY_EXPLAINER_CACHE.get(cache_key)
+        if cached is None:
+            config = load_config()
+            proc_dir = resolve_path(config["paths"]["processed_dir"])
+            df = pd.read_parquet(proc_dir / "nasa_cycle_features.parquet")
+            clean_dev = df[(df["split"] == "dev") & df["is_clean_cycle"] & (df["cycle_idx"] >= 2)][feature_cols]
+            medians = clean_dev.median()
+            bg = shap.kmeans(clean_dev.fillna(medians), min(8, len(clean_dev))).data
+            scaler = pipe.named_steps.get("scaler")
+            iforest = pipe.named_steps.get("model")
+
+            def _predict_fn(arr: np.ndarray) -> np.ndarray:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    if scaler is not None and iforest is not None:
+                        return iforest.decision_function(scaler.transform(arr))
+                    df_in = pd.DataFrame(arr, columns=feature_cols)
+                    return pipe.decision_function(df_in)
+
+            explainer = shap.KernelExplainer(_predict_fn, bg)
+            cached = (explainer, feature_cols, pipe.named_steps.get("imputer"), scaler)
+            _ANOMALY_EXPLAINER_CACHE[cache_key] = cached
+
+    explainer, _, imputer, _ = cached
+
+    # Impute missing entries in the input row via the pipeline's fitted imputer before KernelExplainer
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        x_row = imputer.transform(row_df) if imputer is not None else row_df.to_numpy(dtype=float)
+
+    with _KERNEL_SHAP_LOCK:
+        sv = explainer.shap_values(x_row, nsamples=128, silent=True)
+    vals = np.asarray(sv, dtype=float).ravel()
+    base_val = float(np.atleast_1d(explainer.expected_value)[0])
+    shap_sum = float(np.sum(vals))
+    additivity_diff = abs((base_val + shap_sum) - score_pred)
+
+    all_factors = _build_factor_list(feature_cols, x_row[0], vals)
+    top_factors = all_factors[:top_k]
+
+    return {
+        "explainer_type": "KernelExplainer (IsolationForest decision_function)",
+        "base_value": round(base_val, 6),
+        "prediction_value": round(score_pred, 6),
+        "shap_sum": round(shap_sum, 6),
+        "additivity_diff": float(f"{additivity_diff:.2e}"),
+        "top_factors": top_factors,
+        "all_factors": all_factors,
+        "main_factor": top_factors[0]["feature"] if top_factors else None,
+        "note": "Positive SHAP increases decision_function (more normal); negative SHAP lowers decision_function (toward outlier threshold).",
+    }
+
+
+def explain_hybrid_soh_nn(
+    hi_sequence: np.ndarray | pd.DataFrame,
+    checkpoint_path: Path | None = None,
+    top_k: int = 8,
+) -> dict[str, Any]:
+    """Compute local SHAP contributions for PyTorch HybridSoHTCN using GradientExplainer."""
+    import torch
+    import torch.nn as nn
+    from src.models.soh_hybrid_nn import HybridSoHTCN, build_causal_sequences
+
+    cfg = load_config()
+    ckpt_path = checkpoint_path or resolve_path(
+        cfg.get("paths", {}).get("soh_hybrid_nn_path", "artifacts/models/soh_hybrid_nn.pt")
+    )
+    cache_key = str(ckpt_path.resolve())
+    with _CACHE_LOCK:
+        if cache_key not in _HYBRID_NN_CACHE:
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            feats = list(ckpt["feature_cols"])
+            seq_len = int(ckpt["seq_len"])
+            mu = np.asarray(ckpt["scaler_mean"], dtype=np.float32)
+            sd = np.asarray(ckpt["scaler_std"], dtype=np.float32)
+            model = HybridSoHTCN(n_features=len(feats), hidden_dim=int(ckpt.get("hidden_dim", 32)))
+            model.load_state_dict(ckpt["state_dict"])
+            model.eval()
+
+            class _WrappedHybrid(nn.Module):
+                def __init__(self, inner: nn.Module) -> None:
+                    super().__init__()
+                    self.inner = inner
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.inner(x).unsqueeze(-1)
+
+            wrapped = _WrappedHybrid(model).eval()
+            proc_dir = resolve_path(cfg["paths"]["processed_dir"])
+            hi_df = pd.read_parquet(proc_dir / "nasa_hybrid_hi_dataset.parquet")
+            df_dev = hi_df[hi_df["split"] == "dev"]
+            X_dev, _, _, _, _ = build_causal_sequences(df_dev, feats, seq_len=seq_len, mean=mu, std=sd)
+            step = max(1, len(X_dev) // 64)
+            bg = torch.from_numpy(X_dev[::step][:64])
+            with torch.no_grad():
+                base_val = float(wrapped(bg).mean().item())
+            explainer = shap.GradientExplainer(wrapped, bg)
+            _HYBRID_NN_CACHE[cache_key] = (wrapped, explainer, feats, seq_len, mu, sd, base_val)
+
+    wrapped, explainer, feats, seq_len, mu, sd, base_val = _HYBRID_NN_CACHE[cache_key]
+    if isinstance(hi_sequence, pd.DataFrame):
+        arr = hi_sequence[feats].to_numpy(dtype=np.float32)
+    else:
+        arr = np.asarray(hi_sequence, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+
+    arr_norm = (arr - mu) / sd
+    if len(arr_norm) >= seq_len:
+        win = arr_norm[-seq_len:]
+    else:
+        pad = np.repeat(arr_norm[0:1], seq_len - len(arr_norm), axis=0)
+        win = np.vstack([pad, arr_norm])
+
+    x_tensor = torch.from_numpy(win[None, ...])
+    with torch.no_grad():
+        pred_raw = float(wrapped(x_tensor).item())
+
+    with _NN_SHAP_LOCK:
+        sv = np.asarray(explainer.shap_values(x_tensor, nsamples=200), dtype=float)
+    # sv shape: (1, seq_len, n_features, 1) or (1, seq_len, n_features)
+    sv_2d = sv.reshape(seq_len, len(feats))
+    # Sum contributions over the causal sequence window per feature (preserves additivity across window)
+    feat_shap = sv_2d.sum(axis=0)
+    shap_sum = float(np.sum(feat_shap))
+    additivity_diff = abs((base_val + shap_sum) - pred_raw)
+
+    latest_raw_vals = arr[-1]
+    all_factors = _build_factor_list(feats, latest_raw_vals, feat_shap)
+    top_factors = all_factors[:top_k]
+
+    return {
+        "explainer_type": "GradientExplainer (HybridSoHTCN 1D-TCN+MLP)",
         "base_value": round(base_val, 4),
-        "top_factors": factors,
-        "main_factor": factors[0]["feature"] if factors else None,
+        "prediction_value": round(pred_raw, 4),
+        "shap_sum": round(shap_sum, 4),
+        "additivity_diff": round(additivity_diff, 4),
+        "top_factors": top_factors,
+        "all_factors": all_factors,
+        "main_factor": top_factors[0]["feature"] if top_factors else None,
+        "note": f"Monte-Carlo GradientExplainer aggregated over {seq_len}-cycle causal window (approximate additivity diff={additivity_diff:.3f}% SoH).",
     }
 
 

@@ -21,7 +21,6 @@ BUNDLED_FILES = (
     "configs/battery_pack.yaml",
     "artifacts/models/ecm_params.json",
     "artifacts/models/soh_hybrid_nn.pt",
-    "artifacts/models/autoencoder_anomaly.pt",
     "artifacts/models/particle_filter_rul.json",
 )
 

@@ -2,5 +2,4 @@ include README.md
 include configs/battery_pack.yaml
 include artifacts/models/ecm_params.json
 include artifacts/models/soh_hybrid_nn.pt
-include artifacts/models/autoencoder_anomaly.pt
 include artifacts/models/particle_filter_rul.json

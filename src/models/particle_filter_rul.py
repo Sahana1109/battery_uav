@@ -89,6 +89,9 @@ def _fit_cell_priors(k_arr: np.ndarray, q_arr: np.ndarray, r_arr: np.ndarray | N
     }
 
 
+_PF_PRIORS_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def _systematic_resample(weights: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     n = len(weights)
     positions = (rng.random() + np.arange(n)) / n
@@ -157,8 +160,12 @@ class ParticleFilterRUL:
     ) -> "ParticleFilterRUL":
         cfg = load_config()
         p = path or resolve_path(cfg.get("paths", {}).get("particle_filter_path", "artifacts/models/particle_filter_rul.json"))
-        with open(p, "r", encoding="utf-8") as fh:
-            priors = json.load(fh)
+        key = str(p.resolve())
+        priors = _PF_PRIORS_CACHE.get(key)
+        if priors is None:
+            with open(p, "r", encoding="utf-8") as fh:
+                priors = json.load(fh)
+            _PF_PRIORS_CACHE[key] = priors
         return cls(priors=priors, regime=regime, n_particles=n_particles, seed=seed)
 
     def _step_particles(self, target_cycle: int) -> None:

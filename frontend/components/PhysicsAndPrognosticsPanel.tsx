@@ -55,90 +55,56 @@ export function PhysicsAndPrognosticsPanel({ physics }: { physics: BatteryPhysic
   }));
 
   return (
-    <section className="flex flex-col gap-3">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Card className="p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="eyebrow">EKF Closed-Loop SoC</span>
-            <Badge tone="neutral">2RC-ECM</Badge>
+    <Card>
+      <CardHeader
+        title={`2RC-ECM Physics & Particle Filter RUL · ${pf.n_particles} Particles`}
+        sub={`Sequential Monte Carlo projection to ${fmt(pf.eol_threshold_pct, 0)}% SoH retirement threshold`}
+        right={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone={driftTone}>{ekf.coulomb_drift_detected ? "Drift Fault" : "Coulomb Aligned"}</Badge>
+            <Badge tone={pf.rul_median_cycles <= 20 ? "coral" : pf.rul_median_cycles <= 50 ? "amber" : "sage"}>
+              Median RUL: {fmt(pf.rul_median_cycles, 0)} cyc
+            </Badge>
+            <Badge tone="neutral">
+              90% CI: {fmt(pf.rul_lower_p05_cycles, 0)}–{fmt(pf.rul_upper_p95_cycles, 0)} cyc
+            </Badge>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="num text-[28px] font-semibold leading-none text-ink">{fmt(ekf.soc_ekf_mid_pct, 1)}</span>
-            <span className="text-sm text-ink-mute">%</span>
-            <span className="num ml-auto text-xs text-ink-mute">±{fmt(ekf.ekf_soc_std_pct, 1)}%</span>
-          </div>
-          <p className="num mt-1.5 text-[11px] text-ink-mute">
-            Mean |V innov|: <b className="text-ink">{fmt(ekf.mean_abs_innovation_mV, 1)} mV</b> · End SoC {fmt(ekf.soc_ekf_end_pct, 1)}%
-          </p>
-        </Card>
+        }
+      />
 
-        <Card className="p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="eyebrow">Coulomb Drift Check</span>
-            <Badge tone={driftTone}>{ekf.coulomb_drift_detected ? "Drift Fault" : "Aligned"}</Badge>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="num text-[28px] font-semibold leading-none text-ink">{fmt(ekf.max_abs_coulomb_drift_pct, 2)}</span>
-            <span className="text-sm text-ink-mute">%</span>
-            <span className="ml-auto text-xs text-ink-mute">max |EKF−CC|</span>
-          </div>
-          <p className="num mt-1.5 text-[11px] text-ink-mute">
-            End CC: <b className="text-ink">{fmt(ekf.soc_coulomb_end_pct, 1)}%</b> · Limit <b className="text-ink">12.0%</b>
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="eyebrow">State of Power (10s SoP)</span>
-            <Badge tone="neutral">Peak Limit</Badge>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="num text-[28px] font-semibold leading-none text-ink">{fmt(ekf.sop_discharge_mid_w, 1)}</span>
-            <span className="text-sm text-ink-mute">W</span>
-            <span className="num ml-auto text-xs text-ink-mute">Imax {fmt(ekf.sop_max_discharge_a, 2)} A</span>
-          </div>
-          <p className="num mt-1.5 text-[11px] text-ink-mute">
-            Charge SoP: <b className="text-ink">{fmt(ekf.sop_charge_mid_w, 1)} W</b> (2RC-ECM constrained)
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="eyebrow">Hybrid Physics-NN SoH</span>
-            <Badge tone="neutral">1D-TCN</Badge>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="num text-[28px] font-semibold leading-none text-ink">
-              {physics.hybrid_soh_nn_pct !== null && physics.hybrid_soh_nn_pct !== undefined
-                ? fmt(physics.hybrid_soh_nn_pct, 1)
-                : "—"}
-            </span>
-            <span className="text-sm text-ink-mute">%</span>
-            <span className="ml-auto text-xs text-ink-mute">Cycle {physics.cycle_idx}</span>
-          </div>
-          <p className="mt-1.5 text-[11px] text-ink-mute">
-            Derived from Rdc = ΔV/ΔI, CC charge duration, dV/dt & ΔT
-          </p>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader
-          title={`Particle Filter Bayesian RUL Projection · ${pf.n_particles} Particles`}
-          sub={`Sequential cycle-by-cycle Monte Carlo projection to ${fmt(pf.eol_threshold_pct, 0)}% SoH retirement threshold`}
-          right={
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={pf.rul_median_cycles <= 20 ? "coral" : pf.rul_median_cycles <= 50 ? "amber" : "sage"}>
-                Median RUL: {fmt(pf.rul_median_cycles, 0)} cycles
-              </Badge>
-              <Badge tone="neutral">
-                90% CI: {fmt(pf.rul_lower_p05_cycles, 0)}–{fmt(pf.rul_upper_p95_cycles, 0)} cyc
-              </Badge>
+      <div className="space-y-3 p-4">
+        <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+          <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
+            <div className="eyebrow !text-[10px]">EKF Closed-Loop SoC</div>
+            <div className="num mt-0.5 text-lg font-semibold text-ink">
+              {fmt(ekf.soc_ekf_mid_pct, 1)}% <span className="text-xs font-normal text-ink-mute">±{fmt(ekf.ekf_soc_std_pct, 1)}%</span>
             </div>
-          }
-        />
-        <div className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-[280px_1fr]">
-          <div className="flex flex-col justify-between gap-2 rounded-[8px] border border-line bg-canvas/60 p-3.5 text-xs">
+          </div>
+          <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
+            <div className="eyebrow !text-[10px]">Coulomb Drift Check</div>
+            <div className="num mt-0.5 text-lg font-semibold text-ink">
+              {fmt(ekf.max_abs_coulomb_drift_pct, 2)}% <span className="text-xs font-normal text-ink-mute">/ 12.0% limit</span>
+            </div>
+          </div>
+          <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
+            <div className="eyebrow !text-[10px]">State of Power (10s SoP)</div>
+            <div className="num mt-0.5 text-lg font-semibold text-ink">
+              {fmt(ekf.sop_discharge_mid_w, 1)} W <span className="text-xs font-normal text-ink-mute">({fmt(ekf.sop_max_discharge_a, 2)} A)</span>
+            </div>
+          </div>
+          <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
+            <div className="eyebrow !text-[10px]">Hybrid Physics-NN SoH</div>
+            <div className="num mt-0.5 text-lg font-semibold text-ink">
+              {physics.hybrid_soh_nn_pct !== null && physics.hybrid_soh_nn_pct !== undefined
+                ? `${fmt(physics.hybrid_soh_nn_pct, 1)}%`
+                : "—"}{" "}
+              <span className="text-xs font-normal text-ink-mute">Cycle {physics.cycle_idx}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-[240px_1fr]">
+          <div className="flex flex-col justify-between gap-1.5 rounded-[8px] border border-line bg-canvas/60 p-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="text-ink-mute">Current Cycle</span>
               <span className="num font-semibold text-ink">{pf.current_cycle_idx}</span>
@@ -157,18 +123,18 @@ export function PhysicsAndPrognosticsPanel({ physics }: { physics: BatteryPhysic
                 {fmt(pf.rul_lower_p05_cycles, 0)} – {fmt(pf.rul_upper_p95_cycles, 0)}
               </span>
             </div>
-            <div className="flex items-center justify-between border-t border-line pt-2">
+            <div className="flex items-center justify-between border-t border-line pt-1.5">
               <span className="text-ink-mute">P(EoL ≤ 50 cycles)</span>
               <span className="num font-semibold text-ink">{fmt(pf.eol_within_50_cycles_prob * 100, 1)}%</span>
             </div>
           </div>
 
-          <div className="h-[200px]">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="w-full">
+            <ResponsiveContainer width="100%" height={195}>
               <ComposedChart data={chartData} margin={{ top: 8, right: 16, bottom: 4, left: 0 }}>
                 <CartesianGrid stroke="#EAEAEA" vertical={false} />
                 <XAxis dataKey="horizon" tick={AXIS} />
-                <YAxis domain={[55, 105]} tick={AXIS} width={42} tickFormatter={(v) => `${v}%`} />
+                <YAxis domain={[55, 105]} tick={AXIS} width={44} tickFormatter={(v) => `${v}%`} />
                 <ReferenceLine
                   y={pf.eol_threshold_pct}
                   stroke="#D9695F"
@@ -184,7 +150,7 @@ export function PhysicsAndPrognosticsPanel({ physics }: { physics: BatteryPhysic
             </ResponsiveContainer>
           </div>
         </div>
-      </Card>
-    </section>
+      </div>
+    </Card>
   );
 }

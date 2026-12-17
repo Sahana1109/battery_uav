@@ -125,9 +125,15 @@ export interface ShapFactor {
 }
 
 export interface ShapExplanation {
+  explainer_type?: string;
   base_value: number;
+  prediction_value?: number;
+  shap_sum?: number;
+  additivity_diff?: number;
   top_factors: ShapFactor[];
+  all_factors?: ShapFactor[];
   main_factor: string | null;
+  note?: string;
 }
 
 export interface OperationalTrajectoryPoint {
@@ -211,6 +217,7 @@ export interface PredictionResponse {
       lower_bound: number;
       upper_bound: number;
       model_name: string;
+      shap?: ShapExplanation;
     };
     power?: {
       actual_now_W: number;
@@ -228,6 +235,7 @@ export interface PredictionResponse {
       lower_bound: number;
       upper_bound: number;
       model_name: string;
+      shap?: ShapExplanation;
     };
     temperature?: {
       actual_now_degC: number;
@@ -245,6 +253,7 @@ export interface PredictionResponse {
     is_anomalous: boolean;
     statistical_anomaly_score: number | null;
     findings: AnomalyFinding[];
+    shap_explanation?: ShapExplanation;
   };
   maintenance: {
     status: string;
@@ -310,27 +319,6 @@ export interface ModelPerformanceResponse {
   }[];
 }
 
-export interface AutoencoderChannelAttribution {
-  channel: string;
-  reconstruction_mse: number;
-  excess_ratio_vs_healthy: number;
-  share_of_total_error_pct: number;
-}
-
-export interface AutoencoderResult {
-  is_anomalous: boolean;
-  max_window_mse: number;
-  mean_window_mse: number;
-  threshold_mse_p99: number;
-  anomaly_score_ratio: number;
-  top_faulty_channel: string;
-  top_excess_channel?: string;
-  channel_attribution: AutoencoderChannelAttribution[];
-  worst_window_index: number;
-  n_windows_evaluated: number;
-  xai_summary: string;
-}
-
 export interface ParticleFilterRulResult {
   current_cycle_idx: number;
   n_particles: number;
@@ -370,8 +358,24 @@ export interface BatteryPhysicsResponse {
   reason?: string;
   ecm_ekf?: EcmEkfResult;
   hybrid_soh_nn_pct?: number | null;
-  autoencoder_xai?: AutoencoderResult;
+  hybrid_soh_shap?: ShapExplanation | null;
   particle_filter_rul?: ParticleFilterRulResult;
+}
+
+export interface PackShapAttribution {
+  available: boolean;
+  focus_cell_id: string;
+  focus_battery_id?: string | null;
+  focus_cycle_idx?: number;
+  focus_soh_pct?: number | null;
+  focus_rul_cycles?: number | null;
+  soh_shap?: ShapExplanation | null;
+  rul_shap?: ShapExplanation | null;
+  anomaly_shap?: ShapExplanation | null;
+  ekf_innovation_mV?: number;
+  coulomb_drift_pct?: number;
+  note?: string;
+  reason?: string;
 }
 
 export interface PackEvaluateResponse {
@@ -395,16 +399,7 @@ export interface PackEvaluateResponse {
   weakest_sop_cell: string;
   max_coulomb_drift_pct: number;
   coulomb_drift_cells: string[];
-  autoencoder_pack_xai: {
-    pack_anomalous: boolean;
-    anomalous_cells: string[];
-    faulty_cell_id: string;
-    faulty_sensor_channel: string;
-    highest_cell_mse: number;
-    threshold_mse_p99: number;
-    xai_summary: string;
-    per_cell_results: Record<string, AutoencoderResult>;
-  };
+  pack_shap_attribution?: PackShapAttribution;
   pack_tfet_max_c?: number;
   pack_bal_stat_mask?: number;
   pack_fault_reg_flags?: string[];
@@ -414,7 +409,7 @@ export interface PackEvaluateResponse {
     {
       ecm_ekf: EcmEkfResult;
       hybrid_soh_nn_pct: number | null;
-      autoencoder_xai: AutoencoderResult;
+      hybrid_soh_shap?: ShapExplanation | null;
       particle_filter_rul: ParticleFilterRulResult;
     }
   >;
@@ -428,8 +423,6 @@ export interface PackTelemetryCellFrame {
   dT_dt_c_per_min: number;
   soc_ekf_pct: number;
   sop_w: number;
-  ae_anomalous: boolean;
-  ae_mse: number;
   delta_from_mean_mv: number;
   balancing: boolean;
   status: "green" | "amber" | "red";
@@ -452,4 +445,108 @@ export interface PackTelemetryFrame {
   fault_reg_flags: string[];
   status: "green" | "amber" | "red";
   cells: PackTelemetryCellFrame[];
+}
+
+export interface DaqFaultLogEntry {
+  seq: number;
+  timestamp_utc: string;
+  elapsed_s: number | null;
+  source_mode: string;
+  status: "green" | "amber" | "red";
+  go_nogo: string;
+  weakest_cell_id: string | null;
+  fault_flags: string[];
+  summary: string;
+}
+
+export interface DaqHealthState {
+  timestamp_s: number;
+  cycle_idx: number;
+  step_idx: number;
+  go_nogo: "GO" | "ADVISORY" | "NO-GO";
+  status: "green" | "amber" | "red";
+  health_score: number;
+  xai_summary: string;
+  fault_flags: string[];
+  reasons_red: string[];
+  reasons_amber: string[];
+  replay_completed?: boolean;
+  pack: {
+    pack_voltage_v: number;
+    load_voltage_v: number | null;
+    vpack_vload_diff_v: number;
+    pack_current_a: number;
+    soc_ekf_pct: number;
+    soc_coulomb_pct: number;
+    coulomb_drift_pct: number;
+    coulomb_drift_detected: boolean;
+    max_abs_innovation_v: number;
+    sop_discharge_kw: number;
+    sop_charge_kw: number;
+    estimated_endurance_min: number;
+    dv_imbalance_mv: number;
+    dt_pack_c: number;
+    max_dt_dt_c_per_min: number;
+    tfet_c: number;
+    rdc_mean_ohm: number;
+    rdc_max_ohm: number;
+    rdc_max_growth_pct: number;
+    weakest_cell_id: string;
+    active_balancing_cells: string[];
+    bal_stat_mask: number;
+    fault_reg_mask: number;
+    stale: boolean;
+    stale_age_s: number;
+    qc_flags: string[];
+  };
+  cells: {
+    cell_id: string;
+    voltage_v: number;
+    delta_from_mean_mv: number;
+    temp_c: number;
+    soc_ekf_pct: number;
+    soc_coulomb_pct: number;
+    rdc_ohm: number;
+    rdc_growth_pct: number;
+    balancing: boolean;
+    bal_duty_cycle_pct: number;
+    status: "green" | "amber" | "red";
+  }[];
+  soh: {
+    soh_combined_pct: number;
+    soh_nn_pct: number | null;
+    rdc_ratio_vs_baseline: number;
+  };
+  rul: {
+    rul_median_cycles: number;
+    rul_mean_cycles: number;
+    rul_lower_95_cycles: number;
+    rul_upper_95_cycles: number;
+    eol_within_50_cycles_prob: number;
+  };
+  timing_ms: Record<string, number>;
+}
+
+export interface DaqStatusResponse {
+  seq_id: number;
+  source_mode: "disconnected" | "live_hardware" | "replay_demo";
+  is_live_hardware: boolean;
+  transport: string;
+  source_label: string;
+  replay_speed: number;
+  last_update_iso: string | null;
+  stale: boolean;
+  stale_age_s: number;
+  error: string | null;
+  ring_buffer_frames: number;
+  qc_stats: Record<string, number>;
+  latency_stats: {
+    n_steps?: number;
+    mean_ms?: number;
+    p95_ms?: number;
+    p99_ms?: number;
+    throughput_hz?: number;
+  };
+  health_state: DaqHealthState | null;
+  fault_log: DaqFaultLogEntry[];
 }

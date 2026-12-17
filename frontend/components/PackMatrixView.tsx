@@ -5,7 +5,6 @@ import {
   Activity,
   AlertOctagon,
   CheckCircle2,
-  Download,
   Flame,
   Pause,
   Play,
@@ -13,7 +12,6 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldQuestion,
-  Trash2,
   Zap,
 } from "lucide-react";
 import {
@@ -21,6 +19,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  LabelList,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -28,19 +27,15 @@ import {
   YAxis,
 } from "recharts";
 import { evaluatePack } from "@/lib/api";
-import {
-  humanizeDiagnosticCode,
-  humanizeFaultScenario,
-  humanizeXaiSummary,
-} from "@/lib/labels";
+import { humanizeDiagnosticCode, humanizeFaultScenario } from "@/lib/labels";
 import type {
   BatteryListItem,
   PackEvaluateResponse,
   PackTelemetryCellFrame,
   PackTelemetryFrame,
 } from "@/lib/types";
-import { cx, fmt, type Tone } from "@/lib/ui";
-import { Badge, Card, CardHeader, Dot, Meter } from "./primitives";
+import { cx, fmt } from "@/lib/ui";
+import { Badge, Card, CardHeader, Dot } from "./primitives";
 
 const FAULT_OPTIONS = [
   { id: "nominal", label: "Nominal", desc: "Baseline clean 4S NASA replay" },
@@ -52,11 +47,10 @@ const FAULT_OPTIONS = [
 
 const SPEED_OPTIONS = [1, 5, 10] as const;
 
-interface FaultLogEntry {
+export interface FaultLogEntry {
   id: string;
   timestamp: string;
   mode: "live" | "replay";
-  /** Start of the first replay frame showing the fault; null if no frame shows it. */
   t_s: number | null;
   fault_scenario: string;
   severity: "critical" | "warning";
@@ -64,17 +58,12 @@ interface FaultLogEntry {
   detail: string;
 }
 
-const MAX_LOG_ENTRIES = 200;
-
-// Pack alerts that have a matching per-frame register flag. `onset` lists the flags that mark
-// the start of the condition; `covers` is the flag the alert row replaces in the log.
 const ALERT_FLAGS: Record<string, { onset: string[]; covers: string }> = {
   PACK_IMBALANCE_AMBER: { onset: ["DV_AMBER", "DV_RED"], covers: "DV_AMBER" },
   PACK_IMBALANCE_RED: { onset: ["DV_RED"], covers: "DV_RED" },
   PACK_THERMAL_GRADIENT_AMBER: { onset: ["DT_AMBER", "DT_RED"], covers: "DT_AMBER" },
   PACK_THERMAL_GRADIENT_RED: { onset: ["DT_RED"], covers: "DT_RED" },
   COULOMB_DRIFT_FAULT: { onset: ["COULOMB_DRIFT"], covers: "COULOMB_DRIFT" },
-  AUTOENCODER_XAI_ANOMALY: { onset: ["AE_ANOMALY"], covers: "AE_ANOMALY" },
   PACK_RUL_CRITICAL: { onset: ["RUL_LOW"], covers: "RUL_LOW" },
   PACK_RUL_AMBER: { onset: ["RUL_LOW"], covers: "RUL_LOW" },
 };
@@ -93,11 +82,9 @@ const FLAG_DETAILS: Record<string, string> = {
   TFET_AMBER: "Estimated MOSFET temperature at or above 65 °C.",
   TFET_RED: "Estimated MOSFET temperature at or above 85 °C.",
   COULOMB_DRIFT: "EKF and Coulomb counting diverge.",
-  AE_ANOMALY: "Autoencoder reconstruction error above threshold.",
   RUL_LOW: "Weakest cell RUL is at or below 15 cycles.",
 };
 
-/** One log row per pack alert and per register flag, each stamped with its first frame. */
 function buildFaultEntries(
   res: PackEvaluateResponse,
   faultType: string,
@@ -108,7 +95,7 @@ function buildFaultEntries(
   const scenario =
     faultType === "nominal"
       ? "Nominal Baseline"
-      : `${humanizeFaultScenario(faultType)} (${targetCell})`;
+      : `${humanizeFaultScenario(faultType)} · ${targetCell}`;
   const anchor = `${res.pack_cell_mapping.C4} #${res.pack_cycle_mapping?.C4 ?? "?"}`;
   const timestamp = new Date().toLocaleTimeString();
 
@@ -125,7 +112,6 @@ function buildFaultEntries(
     detail: string,
     t_s: number | null,
   ): FaultLogEntry => ({
-    // Stable per scenario, so re-evaluating the same scenario does not add the row again.
     id: `${anchor}|${scenario}|${code}`,
     timestamp,
     mode,
@@ -158,26 +144,10 @@ function buildFaultEntries(
   return [...alertRows, ...flagRows].sort((a, b) => (a.t_s ?? Infinity) - (b.t_s ?? Infinity));
 }
 
-function statusToTone(status: "green" | "amber" | "red"): Tone {
-  if (status === "red") return "coral";
-  if (status === "amber") return "amber";
-  return "sage";
-}
-
 function barHexColor(status: "green" | "amber" | "red"): string {
   if (status === "red") return "#c84b31";
   if (status === "amber") return "#c97a16";
   return "#2f7d5b";
-}
-
-function thermalTileClasses(tempC: number, isFet = false): string {
-  const redLimit = isFet ? 85 : 60;
-  const amberLimit = isFet ? 65 : 50;
-  const warmLimit = isFet ? 52 : 38;
-  if (tempC >= redLimit) return "border-coral-line bg-coral-bg text-coral-fg";
-  if (tempC >= amberLimit) return "border-amber-line bg-amber-bg text-amber-fg";
-  if (tempC >= warmLimit) return "border-amber-line/60 bg-amber-bg/40 text-ink";
-  return "border-sage-line bg-sage-bg/60 text-sage-fg";
 }
 
 function formatBitmask(mask: number, width: number): string {
@@ -190,11 +160,12 @@ function VoltageTooltip({
   mapping,
 }: {
   active?: boolean;
-  payload?: Array<{ payload?: PackTelemetryCellFrame }>;
+  payload?: Array<{ payload?: BarCellDatum }>;
   mapping: Record<string, string>;
 }) {
   if (!active || !payload?.length || !payload[0]?.payload) return null;
   const c = payload[0].payload;
+  const activeFault = c.fault_tag;
   return (
     <div className="rounded-[8px] border border-line bg-surface px-3 py-2 text-xs shadow-sm">
       <div className="font-semibold text-ink">
@@ -204,10 +175,105 @@ function VoltageTooltip({
         <div>Voltage: {fmt(c.voltage_v, 3)} V</div>
         <div>Δ vs Mean: {c.delta_from_mean_mv >= 0 ? "+" : ""}{fmt(c.delta_from_mean_mv, 1)} mV</div>
         <div>EKF SoC: {fmt(c.soc_ekf_pct, 1)}%</div>
-        <div>Cell Temp: {fmt(c.temp_c, 1)} °C</div>
+        <div>Cell Temp: {fmt(c.temp_c, 1)} °C ({c.dT_dt_c_per_min >= 0 ? "+" : ""}{fmt(c.dT_dt_c_per_min, 2)} °C/min)</div>
         <div>Cell Balancing: {c.balancing ? "Active Bleed" : "Idle"}</div>
+        {activeFault ? <div className="font-semibold text-coral-fg">Alert: {activeFault}</div> : null}
       </div>
     </div>
+  );
+}
+
+interface BarCellDatum extends PackTelemetryCellFrame {
+  fault_tag: string | null;
+  fault_tone: "red" | "amber" | "green";
+  top_sub: string;
+}
+
+function renderTopCellOverlay(props: {
+  x?: number | string;
+  y?: number | string;
+  width?: number | string;
+  index?: number;
+  data?: BarCellDatum[];
+}) {
+  const x = Number(props.x ?? 0);
+  const y = Number(props.y ?? 0);
+  const w = Number(props.width ?? 0);
+  const item = props.index !== undefined && props.data ? props.data[props.index] : undefined;
+  if (!item) return null;
+
+  const cxMid = x + w / 2;
+  const hasFault = Boolean(item.fault_tag);
+  const badgeFill =
+    item.fault_tone === "red"
+      ? "#fde8e4"
+      : item.fault_tone === "amber"
+        ? "#fef3dc"
+        : "#eef7f2";
+  const badgeStroke =
+    item.fault_tone === "red"
+      ? "#c84b31"
+      : item.fault_tone === "amber"
+        ? "#c97a16"
+        : "#2f7d5b";
+  const textFill =
+    item.fault_tone === "red"
+      ? "#9f2f2d"
+      : item.fault_tone === "amber"
+        ? "#8f5407"
+        : "#1e5b40";
+
+  const badgeLabel = hasFault ? item.fault_tag! : "NOMINAL";
+  const pillW = Math.max(92, badgeLabel.length * 7.8 + 20);
+  const pillY = 4;
+  const subY = pillY + 42;
+  const stemStartY = subY + 7;
+
+  return (
+    <g>
+      {y > stemStartY + 2 ? (
+        <line
+          x1={cxMid}
+          y1={stemStartY}
+          x2={cxMid}
+          y2={y}
+          stroke={badgeStroke}
+          strokeWidth={1.5}
+          strokeDasharray="3 3"
+          strokeOpacity={0.7}
+        />
+      ) : null}
+      <rect
+        x={cxMid - pillW / 2}
+        y={pillY}
+        width={pillW}
+        height={24}
+        rx={6}
+        fill={badgeFill}
+        stroke={badgeStroke}
+        strokeWidth={1.5}
+      />
+      <text
+        x={cxMid}
+        y={pillY + 16.5}
+        textAnchor="middle"
+        fill={textFill}
+        fontSize={12.5}
+        fontWeight={800}
+      >
+        {badgeLabel}
+      </text>
+      <text
+        x={cxMid}
+        y={subY}
+        textAnchor="middle"
+        fill="#111827"
+        fontSize={14}
+        fontWeight={800}
+      >
+        {item.top_sub}
+      </text>
+    </g>
   );
 }
 
@@ -218,6 +284,8 @@ export function PackMatrixView({
   cycleIdx,
   maxCycle = 100,
   onCycleIdx,
+  onPackEvaluated,
+  onFaultEntries,
 }: {
   batteries: BatteryListItem[];
   selectedId: string;
@@ -225,6 +293,8 @@ export function PackMatrixView({
   cycleIdx?: number;
   maxCycle?: number;
   onCycleIdx?: (c: number) => void;
+  onPackEvaluated?: (pack: PackEvaluateResponse | null) => void;
+  onFaultEntries?: (entries: FaultLogEntry[]) => void;
 }) {
   const safeMaxCycle = Math.max(1, maxCycle);
   const activeCycle = Math.min(safeMaxCycle, Math.max(1, cycleIdx ?? safeMaxCycle));
@@ -238,57 +308,62 @@ export function PackMatrixView({
   const [pack, setPack] = useState<PackEvaluateResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [faultLog, setFaultLog] = useState<FaultLogEntry[]>([]);
 
-  // Read through a ref so a response already in flight sees the mode chosen after it was sent.
   const daqModeRef = useRef(daqMode);
+  const prevFaultRef = useRef({ faultType, targetCell });
   useEffect(() => {
     daqModeRef.current = daqMode;
   }, [daqMode]);
 
   useEffect(() => {
     const ctrl = new AbortController();
-    setLoading(true);
-    setError(null);
-    evaluatePack(
-      {
-        fault_type: faultType,
-        target_cell: targetCell,
-        n_particles: 600,
-        battery_id: selectedId,
-        cycle_idx: cycleIdx,
-      },
-      ctrl.signal,
-    )
-      .then((res) => {
-        setPack(res);
-        const total = res.pack_telemetry_frames?.length ?? 0;
-        const mode = daqModeRef.current;
-        if (mode === "live" && total > 0) {
-          setFrameIdx(total - 1);
-        } else if (total > 0) {
-          setFrameIdx(faultType === "nominal" ? 0 : Math.min(total - 1, Math.floor(total * 0.65)));
-        }
+    const faultChanged =
+      prevFaultRef.current.faultType !== faultType || prevFaultRef.current.targetCell !== targetCell;
+    prevFaultRef.current = { faultType, targetCell };
+    const delayMs = faultChanged ? 0 : 180;
+    const timer = setTimeout(() => {
+      setLoading(true);
+      setError(null);
+      evaluatePack(
+        {
+          fault_type: faultType,
+          target_cell: targetCell,
+          n_particles: 600,
+          battery_id: selectedId,
+          cycle_idx: cycleIdx,
+        },
+        ctrl.signal,
+      )
+        .then((res) => {
+          setPack(res);
+          onPackEvaluated?.(res);
+          const total = res.pack_telemetry_frames?.length ?? 0;
+          const mode = daqModeRef.current;
+          if (mode === "live" && total > 0) {
+            setFrameIdx(total - 1);
+          } else if (total > 0) {
+            setFrameIdx(faultType === "nominal" ? 0 : Math.min(total - 1, Math.floor(total * 0.65)));
+          }
 
-        const entries = buildFaultEntries(res, faultType, targetCell, mode);
-        if (entries.length > 0) {
-          setFaultLog((prev) => {
-            const logged = new Set(prev.map((r) => r.id));
-            const fresh = entries.filter((r) => !logged.has(r.id));
-            return [...fresh, ...prev].slice(0, MAX_LOG_ENTRIES);
-          });
-        }
-      })
-      .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) {
-          setError(e instanceof Error ? e.message : String(e));
-        }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [faultType, targetCell, selectedId, cycleIdx]);
+          const entries = buildFaultEntries(res, faultType, targetCell, mode);
+          if (entries.length > 0 && onFaultEntries) {
+            onFaultEntries(entries);
+          }
+        })
+        .catch((e: unknown) => {
+          if (!ctrl.signal.aborted) {
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLoading(false);
+        });
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [faultType, targetCell, selectedId, cycleIdx, onPackEvaluated, onFaultEntries]);
 
   const frames: PackTelemetryFrame[] = pack?.pack_telemetry_frames ?? [];
   const maxFrameIdx = Math.max(0, frames.length - 1);
@@ -313,7 +388,6 @@ export function PackMatrixView({
     frames.length > 0 ? frames[Math.min(frameIdx, frames.length - 1)] : null;
 
   const overallStatus: "green" | "amber" | "red" | "unknown" = useMemo(() => {
-    // Never report GO without a current, successful evaluation.
     if (!pack || loading || error) return "unknown";
     const hasCritical = pack.pack_alerts.some((a) => a.severity === "critical");
     const hasWarning = pack.pack_alerts.some((a) => a.severity === "warning");
@@ -324,72 +398,118 @@ export function PackMatrixView({
     return "green";
   }, [pack, loading, error, currentFrame, daqMode]);
 
-  const bannerCopy =
-    overallStatus === "unknown"
-      ? error
-        ? {
-            title: "TELEMETRY ERROR",
-            sub: "Pack evaluation failed — no Go / No-Go decision is available.",
-          }
-        : {
-            title: "EVALUATING / NO TELEMETRY",
-            sub: "Waiting for pack telemetry — no Go / No-Go decision yet.",
-          }
-      : overallStatus === "red"
-      ? {
-          title: "NO-GO · CRITICAL PACK FAULT",
-          sub: "Hard electrical, thermal, or Autoencoder XAI limit breached — abort takeoff / initiate immediate Return-to-Home.",
-        }
-      : overallStatus === "amber"
-        ? {
-            title: "ADVISORY · DERATE / MONITOR",
-            sub: "Warning threshold or active cell balancing detected — apply climb power derate and monitor weakest cell.",
-          }
-        : {
-            title: "GO · PACK NOMINAL",
-            sub: "All series cells within Vc, ΔV, Tc, ΔTpack, Tfet, EKF Coulomb-drift, and Autoencoder MSE envelopes.",
-          };
-
-  const exportLog = (format: "csv" | "json") => {
-    const payload =
-      format === "json"
-        ? JSON.stringify(
-            {
-              exported_at: new Date().toISOString(),
-              pack_cell_mapping: pack?.pack_cell_mapping ?? {},
-              fault_scenario: faultType,
-              target_cell: targetCell,
-              events: faultLog,
-            },
-            null,
-            2,
-          )
-        : [
-            "timestamp,mode,elapsed_s,scenario,severity,code,detail",
-            ...faultLog.map(
-              (r) =>
-                `"${r.timestamp}","${r.mode}",${r.t_s ?? ""},"${r.fault_scenario}","${r.severity}","${r.code}","${r.detail.replace(/"/g, '""')}"`,
-            ),
-          ].join("\n");
-
-    const blob = new Blob([payload], { type: format === "json" ? "application/json" : "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `uav_ivhm_fault_log_${selectedId}_${faultType}.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  const bannerCopy = useMemo(() => {
+    if (overallStatus === "unknown") {
+      return error
+        ? { title: "TELEMETRY ERROR", sub: "Pack evaluation failed — no Go / No-Go decision is available." }
+        : { title: "EVALUATING / NO TELEMETRY", sub: "Waiting for pack telemetry — no Go / No-Go decision yet." };
+    }
+    if (overallStatus === "red") {
+      const critAlert = pack?.pack_alerts.find((a) => a.severity === "critical");
+      const redFlag = currentFrame?.fault_reg_flags.find((f) => f.endsWith("_RED") || f === "COULOMB_DRIFT" || f === "RUL_LOW");
+      return {
+        title: "NO-GO · CRITICAL PACK FAULT",
+        sub: critAlert?.detail ?? (redFlag ? humanizeDiagnosticCode(redFlag) : "Hard electrical, thermal, Coulomb-drift, or RUL threshold breached."),
+      };
+    }
+    if (overallStatus === "amber") {
+      const warnAlert = pack?.pack_alerts.find((a) => a.severity === "warning");
+      const critAlert = pack?.pack_alerts.find((a) => a.severity === "critical");
+      const amberFlag = currentFrame?.fault_reg_flags.find((f) => f.endsWith("_AMBER"));
+      const reason =
+        warnAlert?.detail ??
+        (amberFlag ? `${humanizeDiagnosticCode(amberFlag)} · ΔV ${fmt(currentFrame?.pack_dv_mv, 1)} mV` : null) ??
+        (currentFrame && currentFrame.bal_stat_mask > 0
+          ? `Active cell balancing engaged · ΔV ${fmt(currentFrame.pack_dv_mv, 1)} mV ≥ 50 mV`
+          : null) ??
+        critAlert?.detail ??
+        "Warning threshold or active cell balancing detected.";
+      return {
+        title: "ADVISORY · DERATE / MONITOR",
+        sub: reason,
+      };
+    }
+    return {
+      title: "GO · PACK NOMINAL",
+      sub: "All series cells within Vc, ΔV, Tc, ΔTpack, Tfet, Coulomb-drift, and RUL limits.",
+    };
+  }, [overallStatus, error, pack, currentFrame]);
 
   const cellMapping = pack?.pack_cell_mapping ?? {};
-  const aePack = pack?.autoencoder_pack_xai;
-  const aeRatioPct = aePack
-    ? Math.min(100, (aePack.highest_cell_mse / Math.max(aePack.threshold_mse_p99 * 1.5, 1e-4)) * 100)
-    : 0;
+
+  const barData: BarCellDatum[] = useMemo(() => {
+    if (!currentFrame || !pack) return [];
+    return currentFrame.cells.map((c) => {
+      const cellOut = pack.cells?.[c.cell_id];
+      const driftDetected = Boolean(cellOut?.ecm_ekf?.coulomb_drift_detected);
+      const driftPct = cellOut?.ecm_ekf?.max_abs_coulomb_drift_pct ?? 0;
+      const innovMv = cellOut?.ecm_ekf?.mean_abs_innovation_mV ?? 0;
+      const cellRul = cellOut?.particle_filter_rul?.rul_median_cycles ?? 999;
+
+      let fault_tag: string | null = null;
+      let fault_tone: "red" | "amber" | "green" = c.status;
+
+      if (c.voltage_v <= 2.85) {
+        fault_tag = `CUV ${fmt(c.voltage_v, 2)}V`;
+        fault_tone = "red";
+      } else if (c.temp_c >= 60) {
+        fault_tag = `OTD ${fmt(c.temp_c, 0)}°C`;
+        fault_tone = "red";
+      } else if (driftDetected && (daqMode === "live" || currentFrame.progress_pct >= 20)) {
+        fault_tag = `DRIFT ${fmt(driftPct, 0)}%`;
+        fault_tone = "red";
+      } else if (innovMv >= 250 && (daqMode === "live" || currentFrame.progress_pct >= 35)) {
+        fault_tag = `R-SURGE ${fmt(c.voltage_v, 2)}V`;
+        fault_tone = "red";
+      } else if (c.temp_c >= 50 || c.dT_dt_c_per_min >= 1.5) {
+        fault_tag = `TEMP ${fmt(c.temp_c, 1)}°C`;
+        fault_tone = c.temp_c >= 55 ? "red" : "amber";
+      } else if (c.cell_id === pack.weakest_rul_cell && cellRul <= 15 && (daqMode === "live" || currentFrame.progress_pct >= 35)) {
+        fault_tag = `WEAKEST · ${fmt(cellRul, 0)}c RUL`;
+        fault_tone = "red";
+      } else if (c.voltage_v <= 3.10) {
+        fault_tag = `LOW V ${fmt(c.voltage_v, 2)}V`;
+        fault_tone = "amber";
+      } else if (c.balancing) {
+        fault_tag = "BAL ON";
+        fault_tone = "amber";
+      }
+
+      return {
+        ...c,
+        fault_tag,
+        fault_tone,
+        top_sub: `${fmt(c.voltage_v, 2)}V · ${fmt(c.temp_c, 1)}°C`,
+      };
+    });
+  }, [currentFrame, pack, daqMode]);
+
+  const chartInlineNotice = useMemo(() => {
+    if (!pack || !currentFrame) return null;
+    const critRul = pack.pack_alerts.find((a) => a.code === "PACK_RUL_CRITICAL" || a.code === "PACK_RUL_AMBER");
+    if (critRul) {
+      return {
+        tone: critRul.severity === "critical" ? "coral" : "amber",
+        text: `${humanizeDiagnosticCode(critRul.code)}: ${pack.weakest_rul_cell} is the weakest cell · ${fmt(pack.pack_rul_median_cycles, 0)} cycles remaining`,
+      } as const;
+    }
+    const firstCrit = pack.pack_alerts.find((a) => a.severity === "critical");
+    if (firstCrit) {
+      return { tone: "coral", text: `${humanizeDiagnosticCode(firstCrit.code)}: ${firstCrit.detail}` } as const;
+    }
+    const firstWarn = pack.pack_alerts.find((a) => a.severity === "warning");
+    if (firstWarn) {
+      return { tone: "amber", text: `${humanizeDiagnosticCode(firstWarn.code)}: ${firstWarn.detail}` } as const;
+    }
+    return {
+      tone: "sage",
+      text: `Pack Nominal · Weakest RUL Cell: ${pack.weakest_rul_cell}`,
+    } as const;
+  }, [pack, currentFrame, cellMapping]);
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Top View 1 + View 2 Go/No-Go Banner & Live/Replay Transport Bar */}
+      {/* Simulation Transport, Scenario Injector & Go/No-Go Status */}
       <Card>
         <div
           className={cx(
@@ -403,19 +523,21 @@ export function PackMatrixView({
                   : "border-sage-line bg-sage-bg text-sage-fg",
           )}
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-center gap-3">
             {overallStatus === "unknown" ? (
-              <ShieldQuestion size={20} className="mt-0.5 shrink-0" aria-hidden />
+              <ShieldQuestion size={26} className="shrink-0" aria-hidden />
             ) : overallStatus === "red" ? (
-              <AlertOctagon size={20} className="mt-0.5 shrink-0" aria-hidden />
+              <AlertOctagon size={26} className="shrink-0" aria-hidden />
             ) : overallStatus === "amber" ? (
-              <ShieldAlert size={20} className="mt-0.5 shrink-0" aria-hidden />
+              <ShieldAlert size={26} className="shrink-0" aria-hidden />
             ) : (
-              <CheckCircle2 size={20} className="mt-0.5 shrink-0" aria-hidden />
+              <CheckCircle2 size={26} className="shrink-0" aria-hidden />
             )}
             <div>
-              <div className="text-sm font-bold tracking-[0.04em]">{bannerCopy.title}</div>
-              <p className="text-xs opacity-90">{bannerCopy.sub}</p>
+              <div className="text-[18px] font-extrabold leading-tight tracking-[0.06em] sm:text-[20px]">
+                {bannerCopy.title}
+              </div>
+              <p className="mt-0.5 text-[14px] font-medium opacity-90">{bannerCopy.sub}</p>
             </div>
           </div>
 
@@ -434,9 +556,8 @@ export function PackMatrixView({
           </div>
         </div>
 
-        {/* Mode toggle, Replay transport, Anchor Cell & 4-Fault Injector */}
-        <div className="flex flex-col gap-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-col gap-2.5 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="inline-flex rounded-[7px] border border-line bg-canvas p-0.5">
                 <button
@@ -447,7 +568,7 @@ export function PackMatrixView({
                     daqMode === "replay" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
                   )}
                 >
-                  <Activity size={13} aria-hidden /> Replay Log
+                  <Activity size={13} aria-hidden /> Replay Sim
                 </button>
                 <button
                   type="button"
@@ -457,7 +578,7 @@ export function PackMatrixView({
                     daqMode === "live" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
                   )}
                 >
-                  <Radio size={13} aria-hidden /> Live DAQ
+                  <Radio size={13} aria-hidden /> Latest Frame
                 </button>
               </div>
 
@@ -497,14 +618,14 @@ export function PackMatrixView({
                 </>
               ) : (
                 <Badge tone="sage">
-                  <Dot tone="sage" pulse /> STREAM LOCKED · LATEST FRAME
+                  <Dot tone="sage" pulse /> END-OF-CYCLE SNAPSHOT
                 </Badge>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <label className="flex items-center gap-1.5 text-ink-mute">
-                C4 Anchor Cell
+                C4 Anchor
                 <select
                   value={selectedId}
                   onChange={(e) => onSelectId(e.target.value)}
@@ -512,30 +633,41 @@ export function PackMatrixView({
                 >
                   {batteries.map((b) => (
                     <option key={b.battery_id} value={b.battery_id}>
-                      {b.battery_id} ({b.split})
+                      {b.battery_id}
                     </option>
                   ))}
                 </select>
               </label>
 
               {onCycleIdx ? (
-                <label className="flex items-center gap-1.5 text-ink-mute">
-                  Aging Cycle
-                  <input
-                    type="range"
-                    min={1}
-                    max={safeMaxCycle}
-                    step={1}
-                    value={activeCycle}
-                    onChange={(e) => onCycleIdx(Number(e.target.value))}
-                    aria-label="Aging cycle index"
-                    className="w-24 accent-ink"
-                  />
-                  <span className="num font-semibold text-ink">
-                    #{activeCycle}
-                    <span className="font-normal text-ink-mute"> / {safeMaxCycle}</span>
-                  </span>
-                </label>
+                <div className="flex items-center gap-1.5 text-ink-mute">
+                  <label className="flex items-center gap-1.5">
+                    Cycle
+                    <input
+                      type="range"
+                      min={1}
+                      max={safeMaxCycle}
+                      step={1}
+                      value={activeCycle}
+                      onChange={(e) => onCycleIdx(Number(e.target.value))}
+                      aria-label="Aging cycle index"
+                      className="w-20 accent-ink"
+                    />
+                    <span className="num font-semibold text-ink">
+                      #{activeCycle}/{safeMaxCycle}
+                    </span>
+                  </label>
+                  {activeCycle > 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => onCycleIdx(1)}
+                      title="Jump to healthy Cycle 1 baseline"
+                      className="rounded-[5px] border border-line bg-canvas px-1.5 py-0.5 text-[11px] font-semibold text-ink hover:bg-surface"
+                    >
+                      Cyc 1
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
 
               <label className="flex items-center gap-1.5 text-ink-mute">
@@ -548,7 +680,7 @@ export function PackMatrixView({
                 >
                   {["C1", "C2", "C3", "C4"].map((c) => (
                     <option key={c} value={c}>
-                      {c} {cellMapping[c] ? `(${cellMapping[c]})` : ""}
+                      {c}
                     </option>
                   ))}
                 </select>
@@ -556,10 +688,9 @@ export function PackMatrixView({
             </div>
           </div>
 
-          {/* Replay Timeline Scrubber */}
           {frames.length > 0 && currentFrame ? (
-            <div className="flex items-center gap-3 rounded-[8px] border border-line bg-canvas/60 px-3 py-2 text-xs">
-              <span className="eyebrow !text-[10px] shrink-0">Mission Timeline</span>
+            <div className="flex items-center gap-3 rounded-[8px] border border-line bg-canvas/60 px-3 py-1.5 text-xs">
+              <span className="eyebrow !text-[10px] shrink-0">Timeline</span>
               <input
                 type="range"
                 min={0}
@@ -574,14 +705,13 @@ export function PackMatrixView({
                 className="w-full accent-ink disabled:opacity-50"
               />
               <span className="num shrink-0 font-semibold text-ink">
-                t = {fmt(currentFrame.t_s, 0)} s ({fmt(currentFrame.progress_pct, 0)}%)
+                t = {fmt(currentFrame.t_s, 0)} s · {fmt(currentFrame.progress_pct, 0)}%
               </span>
             </div>
           ) : null}
 
-          {/* 4 Synthetic Fault Injection Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-col gap-2">
+            <div className="grid w-full grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
               {FAULT_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
@@ -589,9 +719,9 @@ export function PackMatrixView({
                   onClick={() => setFaultType(opt.id)}
                   title={opt.desc}
                   className={cx(
-                    "rounded-[6px] border px-2.5 py-1 text-xs font-medium transition-colors",
+                    "w-full rounded-[8px] border px-4 py-2.5 text-center text-[14px] font-bold transition-colors",
                     faultType === opt.id
-                      ? "border-ink bg-ink text-white"
+                      ? "border-ink bg-ink text-white shadow-xs"
                       : "border-line bg-canvas text-ink-2 hover:bg-surface",
                   )}
                 >
@@ -599,7 +729,7 @@ export function PackMatrixView({
                 </button>
               ))}
             </div>
-            {loading ? <span className="text-xs text-ink-mute">Evaluating pack digital twin…</span> : null}
+            {loading ? <span className="text-xs font-medium text-ink-mute">Evaluating simulation…</span> : null}
           </div>
 
           {pack?.quarantine_notice ? (
@@ -610,354 +740,115 @@ export function PackMatrixView({
 
           {error ? (
             <div className="rounded-[8px] border border-coral-line bg-coral-bg px-3 py-2 text-xs text-coral-fg">
-              Pack evaluation error: {error}
+              Pack simulation error: {error}
             </div>
           ) : null}
         </div>
       </Card>
 
-      {/* Pack Overview KPI Strip */}
+      {/* Unified Cell-Level Voltage & Balancing Matrix (with per-cell fault/sensor overlay on top of each bar) */}
       {pack && currentFrame ? (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Pack EKF SoC</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{fmt(currentFrame.pack_soc_pct, 1)}%</div>
-            <div className="mt-0.5 text-[11px] text-ink-mute">Weakest cell limited</div>
-          </Card>
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Stack Vpack / Ipack</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{fmt(currentFrame.pack_voltage_v, 2)} V</div>
-            <div className="num mt-0.5 text-[11px] text-ink-mute">Load: {fmt(currentFrame.pack_current_a, 2)} A</div>
-          </Card>
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Available Power (SoP)</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{fmt(currentFrame.pack_sop_kw, 3)} kW</div>
-            <div className="mt-0.5 text-[11px] text-ink-mute">Peak: {fmt(pack.pack_sop_discharge_kw, 3)} kW</div>
-          </Card>
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Est. Endurance</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{fmt(currentFrame.estimated_endurance_min, 1)} min</div>
-            <div className="mt-0.5 text-[11px] text-ink-mute">At current discharge rate</div>
-          </Card>
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Weakest Cell ID</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{pack.weakest_rul_cell}</div>
-            <div className="mt-0.5 text-[11px] text-ink-mute">
-              {cellMapping[pack.weakest_rul_cell] ?? "—"} · SoP lim: {pack.weakest_sop_cell}
+        <Card className="flex flex-col">
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
+            <div>
+              <h2 className="text-[20px] font-extrabold uppercase tracking-[0.03em] text-ink">
+                Cell-Level Voltage &amp; Balancing Matrix
+              </h2>
+              <p className="mt-0.5 text-[15px] font-semibold text-ink-2">Per-cell sensor changes &amp; faults</p>
             </div>
-          </Card>
-          <Card className="px-3.5 py-3">
-            <div className="eyebrow !text-[10px]">Pack PF RUL (Median)</div>
-            <div className="num mt-1 text-xl font-semibold text-ink">{fmt(pack.pack_rul_median_cycles, 0)} cyc</div>
-            <div className="mt-0.5 text-[11px] text-ink-mute">Coulomb drift: {fmt(pack.max_coulomb_drift_pct, 1)}%</div>
-          </Card>
-        </div>
-      ) : null}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Badge
+                className="px-3.5 py-1.5 text-[14px] font-bold normal-case"
+                tone={
+                  currentFrame.pack_dv_mv >= 200
+                    ? "coral"
+                    : currentFrame.pack_dv_mv >= 120
+                      ? "amber"
+                      : "sage"
+                }
+              >
+                <Zap size={15} aria-hidden /> ΔV = {fmt(currentFrame.pack_dv_mv, 1)} mV
+              </Badge>
+              <Badge tone={currentFrame.pack_dt_c >= 12 ? "coral" : currentFrame.pack_dt_c >= 5 ? "amber" : "sage"} className="px-3.5 py-1.5 text-[14px] font-bold">
+                <Flame size={15} aria-hidden /> ΔT = {fmt(currentFrame.pack_dt_c, 1)} °C · Tfet {fmt(currentFrame.tfet_c, 0)} °C
+              </Badge>
+            </div>
+          </header>
+          <div className="flex flex-col gap-3 p-4">
+            {chartInlineNotice ? (
+              <div
+                className={cx(
+                  "rounded-[8px] border px-4 py-2.5 text-[15px] font-bold",
+                  chartInlineNotice.tone === "coral"
+                    ? "border-coral-line bg-coral-bg text-coral-fg"
+                    : chartInlineNotice.tone === "amber"
+                      ? "border-amber-line bg-amber-bg text-amber-fg"
+                      : "border-sage-line bg-sage-bg text-sage-fg",
+                )}
+              >
+                {chartInlineNotice.text}
+              </div>
+            ) : null}
 
-      {/* CORE VIEW 2: Cell-Level Voltage Matrix & Thermal Heatmap */}
-      {pack && currentFrame ? (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-          {/* Left: Vc1..Vc4 Bar Chart + Amber/Red Thresholds + BAL_STAT Matrix */}
-          <Card className="flex flex-col">
-            <CardHeader
-              title="Cell-Level Voltage & Balancing Matrix (Vc1–Vc4)"
-              sub="Amber: ≤ 3.10 V / ≥ 4.18 V · Red: ≤ 2.85 V / ≥ 4.22 V · Imbalance ΔV Amber ≥ 120 mV, Red ≥ 200 mV"
-              right={
-                <Badge
-                  className="normal-case"
-                  tone={
-                    currentFrame.pack_dv_mv >= 200
-                      ? "coral"
-                      : currentFrame.pack_dv_mv >= 120
-                        ? "amber"
-                        : "sage"
-                  }
-                >
-                  <Zap size={12} aria-hidden /> ΔV = {fmt(currentFrame.pack_dv_mv, 1)} mV
-                </Badge>
-              }
-            />
-            <div className="flex flex-1 flex-col gap-3 p-4">
-              <div className="h-[240px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={currentFrame.cells} margin={{ top: 16, right: 74, left: 0, bottom: 4 }}>
+            <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+              <div className="min-w-0 lg:col-span-9">
+                <ResponsiveContainer width="100%" height={360}>
+                  <BarChart data={barData} margin={{ top: 12, right: 92, left: 6, bottom: 8 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" vertical={false} />
-                    <XAxis dataKey="cell_id" tick={{ fontSize: 12 }} />
-                    <YAxis domain={[1.5, 4.4]} ticks={[1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.4]} tick={{ fontSize: 11 }} unit=" V" />
+                    <XAxis dataKey="cell_id" height={34} tick={{ fontSize: 15, fontWeight: 800, fill: "#111827" }} />
+                    <YAxis domain={[1.5, 5.25]} ticks={[1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]} width={56} tick={{ fontSize: 13, fontWeight: 700, fill: "#374151" }} unit=" V" />
                     <Tooltip content={<VoltageTooltip mapping={cellMapping} />} />
-                    <ReferenceLine y={4.22} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "COV 4.22V", position: "right", dy: -5, fontSize: 10, fill: "#c84b31" }} />
-                    <ReferenceLine y={4.18} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "4.18V", position: "right", dy: 6, fontSize: 10, fill: "#c97a16" }} />
-                    <ReferenceLine y={3.1} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "3.10V", position: "right", dy: -3, fontSize: 10, fill: "#c97a16" }} />
-                    <ReferenceLine y={2.85} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "CUV 2.85V", position: "right", dy: 5, fontSize: 10, fill: "#c84b31" }} />
-                    <Bar dataKey="voltage_v" radius={[5, 5, 0, 0]} maxBarSize={56}>
-                      {currentFrame.cells.map((c) => (
-                        <Cell key={c.cell_id} fill={barHexColor(c.status)} />
+                    <ReferenceLine y={4.22} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "COV 4.22V", position: "right", dy: -6, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
+                    <ReferenceLine y={4.18} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "4.18V", position: "right", dy: 8, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
+                    <ReferenceLine y={3.1} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "3.10V", position: "right", dy: -4, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
+                    <ReferenceLine y={2.85} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "CUV 2.85V", position: "right", dy: 7, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
+                    <Bar dataKey="voltage_v" radius={[6, 6, 0, 0]} maxBarSize={74} isAnimationActive={false}>
+                      {barData.map((c) => (
+                        <Cell key={c.cell_id} fill={barHexColor(c.fault_tone)} />
                       ))}
+                      <LabelList
+                        dataKey="voltage_v"
+                        content={(p) => renderTopCellOverlay({ ...p, data: barData })}
+                      />
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
               </div>
 
-              {/* Active Cell Balancing Indicators */}
-              <div className="rounded-[8px] border border-line bg-canvas/60 p-3">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="eyebrow !text-[10px]">Active Cell Balancing Matrix</span>
-                  <span className="num rounded bg-surface px-2 py-0.5 font-mono text-[11px] font-semibold text-ink border border-line">
-                    Balancing Bitmask: {formatBitmask(currentFrame.bal_stat_mask, currentFrame.cells.length)}
+              <div className="flex flex-col justify-between rounded-[8px] border border-line bg-canvas/60 p-3.5 lg:col-span-3">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-[12.5px] font-extrabold uppercase tracking-[0.06em] text-ink">Active Cell Balancing Matrix</span>
+                  <span className="num rounded border border-line bg-surface px-2.5 py-0.5 font-mono text-[12px] font-bold text-ink">
+                    {formatBitmask(currentFrame.bal_stat_mask, currentFrame.cells.length)}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="flex flex-1 flex-col justify-between gap-2.5">
                   {currentFrame.cells.map((c) => (
                     <div
                       key={c.cell_id}
                       className={cx(
-                        "rounded-[7px] border px-2.5 py-2 text-xs",
-                        c.balancing
-                          ? "border-amber-line bg-amber-bg text-amber-fg"
-                          : "border-line bg-surface text-ink",
+                        "rounded-[8px] border px-3 py-2.5",
+                        c.balancing ? "border-amber-line bg-amber-bg text-amber-fg" : "border-line bg-surface text-ink",
                       )}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold">{c.cell_id}</span>
-                        <Badge tone={c.balancing ? "amber" : "neutral"} className="!px-1.5 !py-0 !text-[10px]">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[14px] font-extrabold">
+                          {c.cell_id}
+                        </span>
+                        <Badge tone={c.balancing ? "amber" : "neutral"} className="!px-2 !py-0.5 !text-[11px] !font-bold">
                           {c.balancing ? "BAL ON" : "IDLE"}
                         </Badge>
                       </div>
-                      <div className="num mt-1 font-semibold">{fmt(c.voltage_v, 3)} V</div>
-                      <div className="num text-[11px] opacity-80">
-                        {c.delta_from_mean_mv >= 0 ? "+" : ""}{fmt(c.delta_from_mean_mv, 1)} mV · {fmt(c.soc_ekf_pct, 0)}%
+                      <div className="num mt-1 text-[14.5px] font-bold">
+                        {fmt(c.voltage_v, 3)} V · {fmt(c.temp_c, 1)} °C
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
             </div>
-          </Card>
-
-          {/* Right: Thermal Heatmap (Tc1..Tc4 + Tfet) + ΔTpack & dT/dt */}
-          <Card className="flex flex-col">
-            <CardHeader
-              title="Pack Thermal Heatmap (Tc1–Tc4 & MOSFET Tfet)"
-              sub="Cell Amber ≥ 50 °C / Red ≥ 60 °C · ΔTpack Amber ≥ 5 °C / Red ≥ 12 °C · Tfet Amber ≥ 65 °C / Red ≥ 85 °C"
-              right={
-                <Badge
-                  tone={
-                    currentFrame.pack_dt_c >= 12
-                      ? "coral"
-                      : currentFrame.pack_dt_c >= 5
-                        ? "amber"
-                        : "sage"
-                  }
-                >
-                  <Flame size={12} aria-hidden /> ΔT = {fmt(currentFrame.pack_dt_c, 1)} °C
-                </Badge>
-              }
-            />
-            <div className="flex flex-1 flex-col gap-3 p-4">
-              {/* Cell Thermal Tiles */}
-              <div className="grid grid-cols-2 gap-2.5">
-                {currentFrame.cells.map((c, idx) => (
-                  <div
-                    key={c.cell_id}
-                    className={cx(
-                      "flex flex-col justify-between rounded-[9px] border p-3.5 transition-colors",
-                      thermalTileClasses(c.temp_c, false),
-                    )}
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold">
-                        Tc{idx + 1} · {c.cell_id} ({cellMapping[c.cell_id] ?? "NASA"})
-                      </span>
-                      <span className="num text-[11px] opacity-85">
-                        {c.dT_dt_c_per_min >= 0 ? "+" : ""}{fmt(c.dT_dt_c_per_min, 2)} °C/m
-                      </span>
-                    </div>
-                    <div className="num mt-2 text-2xl font-bold">{fmt(c.temp_c, 1)} °C</div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] opacity-85">
-                      <span>Limit: 50 / 60 °C</span>
-                      <span>{c.temp_c >= 60 ? "OTD CRITICAL" : c.temp_c >= 50 ? "HIGH TEMP" : "NOMINAL"}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Dedicated BMS PCB / MOSFET Tfet Heatmap Tile */}
-              <div
-                className={cx(
-                  "flex flex-wrap items-center justify-between gap-3 rounded-[9px] border px-4 py-3 transition-colors",
-                  thermalTileClasses(currentFrame.tfet_c, true),
-                )}
-              >
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-[0.05em]">
-                    BMS MOSFET / PCB Sensor · Tfet
-                  </div>
-                  <div className="mt-0.5 text-[11px] opacity-85">
-                    High-current contact &amp; RDS(on) thermal overload monitor (Amber ≥ 65 °C · Red ≥ 85 °C)
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="num text-2xl font-bold">{fmt(currentFrame.tfet_c, 1)} °C</div>
-                  <div className="num text-[11px] opacity-85">
-                    Peak cycle: {fmt(pack.pack_tfet_max_c ?? currentFrame.tfet_c, 1)} °C
-                  </div>
-                </div>
-              </div>
-
-              {/* Thermal Gradient & Ramp Summary */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
-                  <div className="eyebrow !text-[10px]">Pack Thermal Spread (ΔTpack)</div>
-                  <div className="num mt-0.5 text-base font-semibold text-ink">
-                    {fmt(currentFrame.pack_dt_c, 2)} °C{" "}
-                    <span className="text-xs font-normal text-ink-mute">(max {fmt(pack.pack_thermal_gradient_c, 1)} °C)</span>
-                  </div>
-                </div>
-                <div className="rounded-[8px] border border-line bg-canvas/60 px-3 py-2">
-                  <div className="eyebrow !text-[10px]">Peak Heating Rate (dT/dt)</div>
-                  <div className="num mt-0.5 text-base font-semibold text-ink">
-                    {currentFrame.max_dT_dt_c_per_min >= 0 ? "+" : ""}
-                    {fmt(currentFrame.max_dT_dt_c_per_min, 2)} °C/min
-                  </div>
-                </div>
-              </div>
-            </div>
-          </Card>
-        </div>
-      ) : null}
-
-      {/* XAI Root-Cause Attribution & Exportable Fault Log */}
-      {pack ? (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-          <Card className="flex flex-col">
-            <CardHeader
-              title="Autoencoder Pack XAI & Root-Cause Attribution"
-              sub="Unsupervised healthy-baseline reconstruction MSE localized across pack cells & sensors"
-              right={
-                <Badge tone={aePack?.pack_anomalous ? "coral" : "sage"}>
-                  {aePack?.pack_anomalous ? `Fault: ${aePack.faulty_cell_id}` : "AE Nominal"}
-                </Badge>
-              }
-            />
-            <div className="flex flex-1 flex-col gap-3 p-4">
-              {aePack ? (
-                <div className="rounded-[8px] border border-line bg-canvas/60 p-3">
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
-                    <span className="text-ink-mute">Highest Cell MSE vs. p99 Threshold</span>
-                    <span className="num font-semibold text-ink">
-                      {fmt(aePack.highest_cell_mse, 4)} / {fmt(aePack.threshold_mse_p99, 4)}
-                    </span>
-                  </div>
-                  <Meter value={aeRatioPct} tone={aePack.pack_anomalous ? "coral" : "sage"} tick={(1 / 1.5) * 100} />
-                  <p className="mt-2 text-xs text-ink-2">{humanizeXaiSummary(aePack.xai_summary)}</p>
-                </div>
-              ) : null}
-
-              {pack.pack_alerts.length === 0 ? (
-                <div className="flex items-center gap-2 rounded-[8px] border border-sage-line bg-sage-bg px-3 py-2 text-xs text-sage-fg">
-                  <CheckCircle2 size={14} className="shrink-0" aria-hidden />
-                  <span>No active Amber or Red alerts for current scenario. Inject a fault above to verify XAI detection.</span>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {pack.pack_alerts.map((al, i) => (
-                    <div
-                      key={`${al.code}-${i}`}
-                      className={cx(
-                        "flex items-start gap-2 rounded-[8px] border px-3 py-2 text-xs",
-                        al.severity === "critical"
-                          ? "border-coral-line bg-coral-bg text-coral-fg"
-                          : "border-amber-line bg-amber-bg text-amber-fg",
-                      )}
-                    >
-                      {al.severity === "critical" ? (
-                        <AlertOctagon size={14} className="mt-0.5 shrink-0" aria-hidden />
-                      ) : (
-                        <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden />
-                      )}
-                      <div>
-                        <span className="font-semibold">{humanizeDiagnosticCode(al.code)}:</span> {humanizeXaiSummary(al.detail)}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </Card>
-
-          <Card className="flex flex-col">
-            <CardHeader
-              title="Exportable IVHM Fault & Diagnostics Log"
-              sub={`${faultLog.length} recorded event${faultLog.length === 1 ? "" : "s"} in current session`}
-              right={
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={faultLog.length === 0}
-                    onClick={() => exportLog("csv")}
-                    className="flex items-center gap-1 rounded-[6px] border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-canvas disabled:opacity-40"
-                  >
-                    <Download size={12} aria-hidden /> CSV
-                  </button>
-                  <button
-                    type="button"
-                    disabled={faultLog.length === 0}
-                    onClick={() => exportLog("json")}
-                    className="flex items-center gap-1 rounded-[6px] border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-canvas disabled:opacity-40"
-                  >
-                    <Download size={12} aria-hidden /> JSON
-                  </button>
-                  <button
-                    type="button"
-                    disabled={faultLog.length === 0}
-                    onClick={() => setFaultLog([])}
-                    className="flex items-center gap-1 rounded-[6px] border border-line bg-surface px-2 py-1 text-xs text-ink-mute hover:bg-canvas disabled:opacity-40"
-                    title="Clear log"
-                  >
-                    <Trash2 size={12} aria-hidden />
-                  </button>
-                </div>
-              }
-            />
-            <div className="max-h-[240px] flex-1 overflow-auto p-3">
-              {faultLog.length === 0 ? (
-                <p className="px-1 py-4 text-center text-xs text-ink-mute">
-                  Fault events appear automatically whenever an Amber or Red condition triggers. Try clicking{" "}
-                  <strong>Resistance Surge</strong> or <strong>Thermal Excursion</strong> above.
-                </p>
-              ) : (
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-line text-[10px] uppercase tracking-[0.05em] text-ink-mute">
-                      <th className="py-1.5 pr-2">Time</th>
-                      <th className="py-1.5 pr-2">Onset</th>
-                      <th className="py-1.5 pr-2">Scenario</th>
-                      <th className="py-1.5 pr-2">Code</th>
-                      <th className="py-1.5">Detail</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {faultLog.map((row) => (
-                      <tr key={row.id} className="align-top">
-                        <td className="num whitespace-nowrap py-1.5 pr-2 text-ink-mute">{row.timestamp}</td>
-                        <td className="num whitespace-nowrap py-1.5 pr-2 text-ink-mute">
-                          {row.t_s === null ? "—" : `${fmt(row.t_s, 0)} s`}
-                        </td>
-                        <td className="whitespace-nowrap py-1.5 pr-2 font-medium text-ink">{row.fault_scenario}</td>
-                        <td className="whitespace-nowrap py-1.5 pr-2">
-                          <Badge tone={statusToTone(row.severity === "critical" ? "red" : "amber")} className="!px-1.5 !py-0 !text-[10px]">
-                            {humanizeDiagnosticCode(row.code)}
-                          </Badge>
-                        </td>
-                        <td className="py-1.5 text-ink-2">{humanizeXaiSummary(row.detail)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </Card>
-        </div>
+          </div>
+        </Card>
       ) : null}
     </div>
   );

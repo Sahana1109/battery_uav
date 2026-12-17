@@ -210,6 +210,8 @@ class EKFSoCEstimator:
         self.x = np.array([1.0, 0.0, 0.0], dtype=float)  # [soc, v1, v2]
         self.P = np.diag([4e-3, 1e-4, 1e-4]).astype(float)
         self.soc_coulomb = 1.0
+        self._I3 = np.eye(3, dtype=float)
+        self._F = np.eye(3, dtype=float)
 
     def reset(
         self,
@@ -261,7 +263,9 @@ class EKFSoCEstimator:
         v2_pred = a2 * v2_prev + r2 * (1.0 - a2) * float(i_dis_a)
         x_pred = np.array([soc_pred, v1_pred, v2_pred], dtype=float)
 
-        F = np.diag([1.0, a1, a2])
+        F = self._F
+        F[1, 1] = a1
+        F[2, 2] = a2
         P_pred = F @ self.P @ F.T + self.Q
 
         # 3. EKF Measurement Update (Joseph stabilized form)
@@ -274,8 +278,7 @@ class EKFSoCEstimator:
         K = (P_pred @ H.T) / max(S, 1e-9)
         x_upd = x_pred + (K[:, 0] * innov)
         x_upd[0] = float(np.clip(x_upd[0], 0.0, 1.0))
-        I3 = np.eye(3)
-        IKH = I3 - K @ H
+        IKH = self._I3 - K @ H
         self.P = IKH @ P_pred @ IKH.T + (K @ K.T) * self.R
         self.x = x_upd
 

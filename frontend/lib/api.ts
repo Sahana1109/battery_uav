@@ -3,6 +3,7 @@ import type {
   BatteryListItem,
   BatteryOverviewResponse,
   BatteryPhysicsResponse,
+  DaqStatusResponse,
   ModelPerformanceResponse,
   PackEvaluateResponse,
   PredictionResponse,
@@ -69,3 +70,26 @@ export const evaluatePack = (
     body: JSON.stringify(body),
     signal,
   });
+
+export const getDaqState = (signal?: AbortSignal) =>
+  request<DaqStatusResponse>("/api/daq/state", { signal });
+
+export const startDaqStream = (body: {
+  mode: "live" | "replay";
+  transport?: string;
+  host?: string;
+  udp_port?: number;
+  port?: string;
+  baudrate?: number;
+  can_channel?: string;
+  file_path?: string;
+  replay_speed?: number;
+}) =>
+  request<DaqStatusResponse>("/api/daq/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+export const stopDaqStream = () =>
+  request<DaqStatusResponse>("/api/daq/stop", { method: "POST" });

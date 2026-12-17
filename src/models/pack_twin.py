@@ -1,5 +1,5 @@
 """Pack-Level Digital Twin integrating 2RC-ECM, EKF SoC/SoP + Coulomb Drift, Hybrid SoH NN,
-Unsupervised Autoencoder XAI, and Particle Filter RUL.
+Particle Filter RUL, Physics Anomaly Rules, and SHAP Attribution.
 """
 
 from __future__ import annotations
@@ -10,7 +10,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.models.autoencoder_anomaly import AutoencoderAnomalyDetector
+from src.evaluation.explainability import (
+    explain_hybrid_soh_nn,
+    explain_isolation_forest_anomaly,
+    explain_single_prediction,
+    predict_interval_with_shap,
+)
+from src.models.model_registry import ModelRegistry
 from src.models.particle_filter_rul import ParticleFilterRUL, _regime_from_temp
 from src.models.soh_hybrid_nn import HYBRID_HI_FEATURES, predict_hybrid_soh_sequence
 from src.physics.ekf_estimator import EKFSoCEstimator, TwoRCECM
@@ -18,12 +24,12 @@ from src.utils.config import load_config, resolve_path
 
 
 class PackDigitalTwin:
-    """Thread-safe coordinator for pack & cell physics + neural + SMC diagnostics."""
+    """Thread-safe coordinator for pack & cell physics + neural + SMC + SHAP diagnostics."""
 
     def __init__(self) -> None:
         self.config = load_config()
         self.ecm = TwoRCECM.from_json()
-        self.ae_detector = AutoencoderAnomalyDetector()
+        self.registry = ModelRegistry()
         self._pf_priors_path = resolve_path(
             self.config.get("paths", {}).get("particle_filter_path", "artifacts/models/particle_filter_rul.json")
         )
@@ -38,8 +44,9 @@ class PackDigitalTwin:
         hi_history: pd.DataFrame | None = None,
         n_particles: int = 800,
         coulomb_drift_threshold_pct: float = 12.0,
+        compute_nn_shap: bool = True,
     ) -> dict[str, Any]:
-        """Run full 2RC-ECM + EKF + Hybrid NN + Autoencoder + Particle Filter on a single cell."""
+        """Run 2RC-ECM + EKF + Hybrid NN (with SHAP) + Particle Filter on a single cell."""
         ts_sorted = ts_cycle.sort_values("Time").reset_index(drop=True)
         cyc_sorted = cycles_history.sort_values("cycle_idx").reset_index(drop=True)
         latest = cyc_sorted.iloc[-1]
@@ -77,16 +84,20 @@ class PackDigitalTwin:
         drift_flagged = any(s.coulomb_drift_detected for s in ekf_steps)
         mean_abs_innov_mv = float(np.mean([abs(s.innovation_v) for s in ekf_steps]) * 1000.0)
 
-        # Hybrid SoH NN prediction (if HI sequence provided)
+        # Hybrid SoH NN prediction + GradientExplainer SHAP (if HI sequence provided)
         hybrid_soh_pred = None
+        hybrid_soh_shap = None
         if hi_history is not None and not hi_history.empty:
             hybrid_soh_pred = round(
                 predict_hybrid_soh_sequence(hi_history[HYBRID_HI_FEATURES], checkpoint_path=self._soh_nn_path),
                 2,
             )
-
-        # Unsupervised Autoencoder anomaly & XAI channel attribution
-        ae_res = self.ae_detector.score_telemetry(ts_sorted)
+            if compute_nn_shap:
+                hybrid_soh_shap = explain_hybrid_soh_nn(
+                    hi_history[HYBRID_HI_FEATURES],
+                    checkpoint_path=self._soh_nn_path,
+                    top_k=8,
+                )
 
         # Sequential Particle Filter RUL update across cell's observed cycles
         reg = _regime_from_temp(amb_temp)
@@ -118,8 +129,53 @@ class PackDigitalTwin:
                 "ekf_soc_std_pct": last_step.ekf_soc_std_pct,
             },
             "hybrid_soh_nn_pct": hybrid_soh_pred,
-            "autoencoder_xai": ae_res,
+            "hybrid_soh_shap": hybrid_soh_shap,
             "particle_filter_rul": pf_rul,
+        }
+
+    def _compute_pack_shap_attribution(
+        self,
+        focus_cell_id: str,
+        cell_cycles_map: dict[str, pd.DataFrame],
+        cell_outputs: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compute SHAP attribution for the pack's weakest/anomalous cell using trained ML models."""
+        cyc_df = cell_cycles_map.get(focus_cell_id)
+        if cyc_df is None or cyc_df.empty:
+            return {"available": False, "focus_cell_id": focus_cell_id, "reason": "No cycle history for focus cell."}
+
+        latest_row = cyc_df.sort_values("cycle_idx").iloc[-1].to_dict()
+        latest_row["horizon_cycles"] = 10
+
+        soh_shap = None
+        rul_shap = None
+        anomaly_shap = None
+        soh_pred = None
+        rul_pred = None
+        if self.registry.is_available("soh"):
+            soh_res, soh_shap = predict_interval_with_shap(self.registry.load("soh"), latest_row, top_k=6)
+            soh_pred = soh_res["prediction"]
+        if self.registry.is_available("rul"):
+            rul_res, rul_shap = predict_interval_with_shap(self.registry.load("rul"), latest_row, top_k=6)
+            rul_pred = rul_res["prediction"]
+        if self.registry.is_available("anomaly"):
+            anomaly_shap = explain_isolation_forest_anomaly(self.registry.load("anomaly"), latest_row, top_k=6)
+
+        return {
+            "available": True,
+            "focus_cell_id": focus_cell_id,
+            "focus_cycle_idx": int(latest_row.get("cycle_idx", 1)),
+            "focus_soh_pct": soh_pred,
+            "focus_rul_cycles": rul_pred,
+            "soh_shap": soh_shap,
+            "rul_shap": rul_shap,
+            "anomaly_shap": anomaly_shap,
+            "ekf_innovation_mV": cell_outputs[focus_cell_id]["ecm_ekf"]["mean_abs_innovation_mV"],
+            "coulomb_drift_pct": cell_outputs[focus_cell_id]["ecm_ekf"]["max_abs_coulomb_drift_pct"],
+            "note": (
+                "SHAP attributions explain the trained SoH, RUL, and IsolationForest models on the weakest/focus cell's "
+                "cycle features. Instantaneous pack ΔV, ΔT, and EKF Coulomb-drift alerts come from deterministic physics limits."
+            ),
         }
 
     def evaluate_pack(
@@ -129,7 +185,7 @@ class PackDigitalTwin:
         n_particles: int = 800,
         coulomb_drift_threshold_pct: float = 12.0,
     ) -> dict[str, Any]:
-        """Evaluate an N-cell series UAV pack (e.g. 12S C1..C12) with pack-level SoC, SoP, RUL & XAI."""
+        """Evaluate an N-cell series UAV pack with pack-level SoC, SoP, RUL, physics rules & SHAP attribution."""
         cell_outputs: dict[str, dict[str, Any]] = {}
         for cid in sorted(cell_timeseries_map.keys()):
             cell_outputs[cid] = self.evaluate_cell_physics(
@@ -137,25 +193,26 @@ class PackDigitalTwin:
                 cycles_history=cell_cycles_map[cid],
                 n_particles=n_particles,
                 coulomb_drift_threshold_pct=coulomb_drift_threshold_pct,
+                compute_nn_shap=False,
             )
-
-        ae_pack = self.ae_detector.score_pack(cell_timeseries_map)
 
         # Pack-level series aggregation (weakest-cell limited)
         mid_socs = [v["ecm_ekf"]["soc_ekf_mid_pct"] for v in cell_outputs.values()]
         sops_w = [v["ecm_ekf"]["sop_discharge_mid_w"] for v in cell_outputs.values()]
         ruls = [v["particle_filter_rul"]["rul_median_cycles"] for v in cell_outputs.values()]
         drifts = [v["ecm_ekf"]["max_abs_coulomb_drift_pct"] for v in cell_outputs.values()]
+        innovs = [v["ecm_ekf"]["mean_abs_innovation_mV"] for v in cell_outputs.values()]
         drift_cells = [cid for cid, v in cell_outputs.items() if v["ecm_ekf"]["coulomb_drift_detected"]]
 
         weakest_rul_cell = min(cell_outputs.keys(), key=lambda c: cell_outputs[c]["particle_filter_rul"]["rul_median_cycles"])
         weakest_sop_cell = min(cell_outputs.keys(), key=lambda c: cell_outputs[c]["ecm_ekf"]["sop_discharge_mid_w"])
+        highest_innov_cell = max(cell_outputs.keys(), key=lambda c: cell_outputs[c]["ecm_ekf"]["mean_abs_innovation_mV"])
 
         n_series = len(cell_outputs)
         # Series pack SoP = N_series * weakest cell SoP
         pack_sop_kw = round((min(sops_w) * n_series) / 1000.0, 3)
 
-        # Pack-level voltage imbalance (dV) & thermal gradient (dT) Amber/Red rules (Section 5)
+        # Pack-level voltage imbalance (dV), thermal gradient (dT), and ECM innovation rules
         mid_voltages = [
             float(df.sort_values("Time")["Voltage_measured"].iloc[len(df) // 2])
             for df in cell_timeseries_map.values()
@@ -180,8 +237,10 @@ class PackDigitalTwin:
 
         if drift_cells:
             pack_alerts.append({"severity": "critical", "code": "COULOMB_DRIFT_FAULT", "detail": f"EKF vs Coulomb counting divergence detected on cell(s): {', '.join(drift_cells)}."})
-        if ae_pack["pack_anomalous"]:
-            pack_alerts.append({"severity": "critical", "code": "AUTOENCODER_XAI_ANOMALY", "detail": ae_pack["xai_summary"]})
+
+        max_innov_mv = max(innovs) if innovs else 0.0
+        if max_innov_mv >= 250.0:
+            pack_alerts.append({"severity": "critical", "code": "ECM_RESIDUAL_FAULT", "detail": f"2RC-ECM voltage innovation residual on {highest_innov_cell} reached {max_innov_mv:.1f} mV (>= 250 mV limit)."})
 
         pack_rul = round(float(min(ruls)), 2)
         if pack_rul <= 15.0:
@@ -189,10 +248,16 @@ class PackDigitalTwin:
         elif pack_rul <= 30.0:
             pack_alerts.append({"severity": "warning", "code": "PACK_RUL_AMBER", "detail": f"Weakest cell {weakest_rul_cell} projected RUL is {pack_rul:.0f} cycles (<= 30 cycle advisory threshold)."})
 
+        focus_cell = (
+            drift_cells[0]
+            if drift_cells
+            else (highest_innov_cell if max_innov_mv >= 150.0 else weakest_rul_cell)
+        )
+        pack_shap = self._compute_pack_shap_attribution(focus_cell, cell_cycles_map, cell_outputs)
+
         telemetry_frames = self._build_pack_telemetry_frames(
             cell_timeseries_map=cell_timeseries_map,
             cell_outputs=cell_outputs,
-            ae_pack=ae_pack,
             drift_cells=drift_cells,
             pack_sop_kw=pack_sop_kw,
             pack_rul=pack_rul,
@@ -213,7 +278,7 @@ class PackDigitalTwin:
             "weakest_sop_cell": weakest_sop_cell,
             "max_coulomb_drift_pct": round(float(max(drifts)), 3),
             "coulomb_drift_cells": drift_cells,
-            "autoencoder_pack_xai": ae_pack,
+            "pack_shap_attribution": pack_shap,
             "cells": cell_outputs,
             "pack_tfet_max_c": tfet_max_c,
             "pack_bal_stat_mask": latest_bal_mask,
@@ -225,7 +290,6 @@ class PackDigitalTwin:
         self,
         cell_timeseries_map: dict[str, pd.DataFrame],
         cell_outputs: dict[str, dict[str, Any]],
-        ae_pack: dict[str, Any],
         drift_cells: list[str],
         pack_sop_kw: float,
         pack_rul: float = 100.0,
@@ -271,8 +335,6 @@ class PackDigitalTwin:
                         "dT_dt_c_per_min": round(dt_rate, 2),
                         "soc_ekf_pct": round(soc_pct, 1),
                         "sop_w": round(float(ekf["sop_discharge_mid_w"]), 2),
-                        "ae_anomalous": bool(cell_outputs[cid]["autoencoder_xai"]["is_anomalous"]),
-                        "ae_mse": round(float(cell_outputs[cid]["autoencoder_xai"]["max_window_mse"]), 4),
                         "t_s": t_s,
                     }
                 )
@@ -334,12 +396,10 @@ class PackDigitalTwin:
                 flags.append("TFET_AMBER")
             if drift_cells and frac >= 0.20:
                 flags.append("COULOMB_DRIFT")
-            if ae_pack.get("pack_anomalous") and frac >= 0.35:
-                flags.append("AE_ANOMALY")
             if pack_rul <= 15.0 and frac >= 0.35:
                 flags.append("RUL_LOW")
 
-            if any(f.endswith("_RED") or f in ("COULOMB_DRIFT", "AE_ANOMALY", "RUL_LOW") for f in flags):
+            if any(f.endswith("_RED") or f in ("COULOMB_DRIFT", "RUL_LOW") for f in flags):
                 frame_status = "red"
             elif any(f.endswith("_AMBER") for f in flags) or bal_mask > 0:
                 frame_status = "amber"

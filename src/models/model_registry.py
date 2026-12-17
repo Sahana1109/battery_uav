@@ -25,6 +25,18 @@ MODEL_FILES = {
 }
 
 
+def _force_single_thread_inference(obj: Any) -> None:
+    """Force n_jobs=1 on loaded scikit-learn ensembles to avoid worker-pool overhead on real-time single-row calls."""
+    if hasattr(obj, "n_jobs"):
+        try:
+            obj.set_params(n_jobs=1)
+        except Exception:
+            pass
+    if hasattr(obj, "named_steps"):
+        for step in obj.named_steps.values():
+            _force_single_thread_inference(step)
+
+
 class ModelRegistry:
     """Thread-safe NASA artifact loader & predictor."""
 
@@ -32,6 +44,7 @@ class ModelRegistry:
         config = load_config()
         self.models_dir = models_dir or resolve_path(config["paths"]["models_dir"])
         self._cache: dict[str, dict[str, Any]] = {}
+        self._status_cache: dict[str, Any] | None = None
 
     def is_available(self, key: str) -> bool:
         fname = MODEL_FILES.get(key)
@@ -47,10 +60,14 @@ class ModelRegistry:
         if not path.exists():
             raise FileNotFoundError(f"Trained NASA model artifact for '{key}' not found at {path}")
         art = joblib.load(path)
+        if isinstance(art, dict) and "pipeline" in art:
+            _force_single_thread_inference(art["pipeline"])
         self._cache[key] = art
         return art
 
     def status_summary(self) -> dict[str, Any]:
+        if self._status_cache is not None:
+            return self._status_cache
         out: dict[str, Any] = {}
         for key, fname in MODEL_FILES.items():
             path = self.models_dir / fname
@@ -75,6 +92,7 @@ class ModelRegistry:
                 }
             else:
                 out[key] = {"available": False, "reason": f"Missing NASA artifact {fname}"}
+        self._status_cache = out
         return out
 
     def predict_with_interval(self, key: str, features: dict[str, Any]) -> dict[str, Any]:
