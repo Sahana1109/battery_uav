@@ -9,7 +9,6 @@ from fastapi.responses import Response, StreamingResponse
 
 from backend.schemas.api_schemas import DaqIngestRequest, DaqStartRequest
 from backend.services.daq_service import LiveDAQManager
-from backend.services.physics_proxy import proxy_json_or_bytes, proxy_sse_stream
 
 
 def create_daq_router(
@@ -19,6 +18,8 @@ def create_daq_router(
 ) -> APIRouter:
     """Create /api/daq/* routes backed locally by daq_manager or proxied when configured."""
     daq_router = APIRouter()
+    if proxy_url_getter is not None:
+        from backend.services.physics_proxy import proxy_json_or_bytes, proxy_sse_stream
 
     def _use_proxy() -> bool:
         return bool(proxy_url_getter and proxy_url_getter())
