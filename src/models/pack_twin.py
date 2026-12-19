@@ -11,14 +11,12 @@ import numpy as np
 import pandas as pd
 
 from src.evaluation.explainability import (
-    explain_hybrid_soh_nn,
     explain_isolation_forest_anomaly,
     explain_single_prediction,
     predict_interval_with_shap,
 )
 from src.models.model_registry import ModelRegistry
 from src.models.particle_filter_rul import ParticleFilterRUL, _regime_from_temp
-from src.models.soh_hybrid_nn import HYBRID_HI_FEATURES, predict_hybrid_soh_sequence
 from src.physics.ekf_estimator import EKFSoCEstimator, TwoRCECM
 from src.utils.config import load_config, resolve_path
 
@@ -26,10 +24,10 @@ from src.utils.config import load_config, resolve_path
 class PackDigitalTwin:
     """Thread-safe coordinator for pack & cell physics + neural + SMC + SHAP diagnostics."""
 
-    def __init__(self) -> None:
+    def __init__(self, registry: ModelRegistry | None = None) -> None:
         self.config = load_config()
         self.ecm = TwoRCECM.from_json()
-        self.registry = ModelRegistry()
+        self.registry = registry if registry is not None else ModelRegistry()
         self._pf_priors_path = resolve_path(
             self.config.get("paths", {}).get("particle_filter_path", "artifacts/models/particle_filter_rul.json")
         )
@@ -88,11 +86,15 @@ class PackDigitalTwin:
         hybrid_soh_pred = None
         hybrid_soh_shap = None
         if hi_history is not None and not hi_history.empty:
+            from src.models.soh_hybrid_nn import HYBRID_HI_FEATURES, predict_hybrid_soh_sequence
+
             hybrid_soh_pred = round(
                 predict_hybrid_soh_sequence(hi_history[HYBRID_HI_FEATURES], checkpoint_path=self._soh_nn_path),
                 2,
             )
             if compute_nn_shap:
+                from src.evaluation.explainability import explain_hybrid_soh_nn
+
                 hybrid_soh_shap = explain_hybrid_soh_nn(
                     hi_history[HYBRID_HI_FEATURES],
                     checkpoint_path=self._soh_nn_path,

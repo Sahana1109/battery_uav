@@ -12,11 +12,11 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from uav_battery_ivhm.daq_reader import DAQReader
-from uav_battery_ivhm.engine import IVHMEngine
-from uav_battery_ivhm.profiler import generate_synthetic_flight_df
+if TYPE_CHECKING:
+    from uav_battery_ivhm.daq_reader import DAQReader
+    from uav_battery_ivhm.engine import IVHMEngine
 
 
 class LiveDAQManager:
@@ -44,6 +44,8 @@ class LiveDAQManager:
 
     def _get_engine(self) -> IVHMEngine:
         if self._engine is None:
+            from uav_battery_ivhm.engine import IVHMEngine
+
             self._engine = IVHMEngine()
         return self._engine
 
@@ -78,6 +80,9 @@ class LiveDAQManager:
         replay_speed: float = 1.0,
     ) -> dict[str, Any]:
         """Start Live Hardware DAQ (udp/serial/can/nidaqmx/queue) or Post-Flight Replay (.csv/.parquet/.tdms/demo)."""
+        from uav_battery_ivhm.daq_reader import DAQReader
+        from uav_battery_ivhm.profiler import generate_synthetic_flight_df
+
         self.stop()
         self._stop_event.clear()
 
@@ -159,6 +164,8 @@ class LiveDAQManager:
 
     def push_live_packet(self, record: dict[str, Any]) -> dict[str, Any]:
         """Ingest a single live telemetry packet through DAQReader + IVHMEngine immediately."""
+        from uav_battery_ivhm.daq_reader import DAQReader
+
         engine = self._get_engine()
         with self._lock:
             if self._reader is None or self.source_mode != "live_hardware":

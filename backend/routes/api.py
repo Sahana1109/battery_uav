@@ -5,20 +5,20 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
 from backend.db.models import PredictionHistory
+from backend.routes.daq_routes import create_daq_router
 from backend.schemas.api_schemas import (
-    DaqIngestRequest,
-    DaqStartRequest,
     ExplanationRequest,
     PackEvaluateRequest,
     PredictCycleRequest,
 )
 from backend.services.daq_service import LiveDAQManager
 from backend.services.nasa_service import NasaBatteryService
+from backend.services.physics_proxy import get_physics_service_url, proxy_json_or_bytes
+from src.models.model_registry import MODEL_FILES
 from src.nlp.explanation_engine import generate_explanation
 
 
@@ -29,10 +29,15 @@ daq_manager = LiveDAQManager()
 
 @router.get("/health")
 def api_health() -> dict[str, Any]:
-    return {
+     return {
         "status": "ok",
         "dataset": "NASA PCoE Li-ion Battery Aging Dataset",
-        "models": service.registry.status_summary(),
+        "models": {
+            key: {
+                "available": service.registry.is_available(key)
+            }
+            for key in MODEL_FILES
+        },
     }
 
 
@@ -98,11 +103,17 @@ def models_performance() -> dict[str, Any]:
 
 
 @router.get("/battery/{battery_id}/physics")
-def battery_physics(
+async def battery_physics(
     battery_id: str,
     cycle_idx: int | None = Query(default=None, ge=1),
     n_particles: int = Query(default=800, ge=500, le=1000),
-) -> dict[str, Any]:
+) -> Any:
+    if get_physics_service_url():
+        return await proxy_json_or_bytes(
+            "GET",
+            f"/api/battery/{battery_id}/physics",
+            params={"cycle_idx": cycle_idx, "n_particles": n_particles},
+        )
     try:
         return service.get_battery_physics(battery_id, cycle_idx=cycle_idx, n_particles=n_particles)
     except KeyError as exc:
@@ -155,52 +166,4 @@ def predictions_history(
     }
 
 
-@router.get("/daq/state")
-def daq_state() -> dict[str, Any]:
-    return daq_manager.get_state()
-
-
-@router.post("/daq/start")
-def daq_start(req: DaqStartRequest) -> dict[str, Any]:
-    try:
-        return daq_manager.start(
-            mode=req.mode,
-            transport=req.transport,
-            host=req.host,
-            udp_port=req.udp_port,
-            port=req.port,
-            baudrate=req.baudrate,
-            can_channel=req.can_channel,
-            file_path=req.file_path,
-            replay_speed=req.replay_speed,
-        )
-    except (ValueError, FileNotFoundError, ImportError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/daq/stop")
-def daq_stop() -> dict[str, Any]:
-    return daq_manager.stop()
-
-
-@router.post("/daq/ingest")
-def daq_ingest(req: DaqIngestRequest) -> dict[str, Any]:
-    try:
-        return daq_manager.push_live_packet(req.model_dump(exclude_none=True))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/daq/stream")
-async def daq_stream() -> StreamingResponse:
-    return StreamingResponse(daq_manager.sse_events(), media_type="text/event-stream")
-
-
-@router.get("/daq/fault-log/export")
-def daq_fault_log_export(format: str = Query(default="json", pattern="^(json|csv)$")) -> Response:
-    payload, media_type = daq_manager.export_fault_log(fmt=format)
-    return Response(
-        content=payload,
-        media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename=uav_ivhm_fault_log.{format}"},
-    )
+router.include_router(create_daq_router(daq_manager, proxy_url_getter=get_physics_service_url))

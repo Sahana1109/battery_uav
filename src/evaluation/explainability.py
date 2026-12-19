@@ -8,6 +8,7 @@ Distinguishes learned statistical feature contributions from physical causation.
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 import warnings
@@ -15,9 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import joblib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import shap
@@ -70,6 +68,7 @@ def explain_single_prediction(
     artifact: dict[str, Any],
     features: dict[str, Any],
     top_k: int = 6,
+    cache_explainer: bool = True,
 ) -> dict[str, Any]:
     """Compute exact local SHAP contributions for one tree-based prediction instance."""
     feature_cols = artifact["feature_cols"]
@@ -86,7 +85,8 @@ def explain_single_prediction(
         explainer = _TREE_EXPLAINER_CACHE.get(cache_key)
         if explainer is None:
             explainer = shap.TreeExplainer(model)
-            _TREE_EXPLAINER_CACHE[cache_key] = explainer
+            if cache_explainer:
+                _TREE_EXPLAINER_CACHE[cache_key] = explainer
 
     shap_vals = explainer.shap_values(X_imp)
     if isinstance(shap_vals, list):
@@ -115,9 +115,10 @@ def predict_interval_with_shap(
     artifact: dict[str, Any],
     features: dict[str, Any],
     top_k: int = 6,
+    cache_explainer: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run single-pass prediction + conformal interval + exact TreeExplainer SHAP without duplicate imputation."""
-    shap_res = explain_single_prediction(artifact, features, top_k=top_k)
+    shap_res = explain_single_prediction(artifact, features, top_k=top_k, cache_explainer=cache_explainer)
     pred = float(shap_res["prediction_value"])
     lo_clip, hi_clip = artifact.get("clip_bounds", (None, None))
     if lo_clip is not None:
@@ -168,12 +169,34 @@ def explain_isolation_forest_anomaly(
         if cached is None:
             config = load_config()
             proc_dir = resolve_path(config["paths"]["processed_dir"])
-            df = pd.read_parquet(proc_dir / "nasa_cycle_features.parquet")
-            clean_dev = df[(df["split"] == "dev") & df["is_clean_cycle"] & (df["cycle_idx"] >= 2)][feature_cols]
+            required_cols = list(dict.fromkeys(
+                ["split", "is_clean_cycle", "cycle_idx", *feature_cols]
+            ))
+            df = pd.read_parquet(
+                proc_dir / "nasa_cycle_features.parquet",
+                columns=required_cols,
+                filters=[
+                    ("split", "=", "dev"),
+                    ("is_clean_cycle", "=", True),
+                    ("cycle_idx", ">=", 2),
+                ],
+            )
+            clean_dev = df[feature_cols]
+            if clean_dev.empty:
+                raise ValueError("No clean development cycles available for anomaly SHAP.")
+
             medians = clean_dev.median()
-            bg = shap.kmeans(clean_dev.fillna(medians), min(8, len(clean_dev))).data
+            background_pool = clean_dev.sample(
+                n=min(1000, len(clean_dev)),
+                random_state=42,
+            )
+            bg = shap.kmeans(
+                background_pool.fillna(medians),
+                min(8, len(background_pool)),
+            ).data
+            del background_pool, clean_dev, df
             scaler = pipe.named_steps.get("scaler")
-            iforest = pipe.named_steps.get("model")
+            iforest = pipe.named_steps.get("iforest") or pipe.named_steps.get("model")
 
             def _predict_fn(arr: np.ndarray) -> np.ndarray:
                 with warnings.catch_warnings():
@@ -227,6 +250,12 @@ def explain_hybrid_soh_nn(
     import torch.nn as nn
     from src.models.soh_hybrid_nn import HybridSoHTCN, build_causal_sequences
 
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
     cfg = load_config()
     ckpt_path = checkpoint_path or resolve_path(
         cfg.get("paths", {}).get("soh_hybrid_nn_path", "artifacts/models/soh_hybrid_nn.pt")
@@ -242,6 +271,7 @@ def explain_hybrid_soh_nn(
             model = HybridSoHTCN(n_features=len(feats), hidden_dim=int(ckpt.get("hidden_dim", 32)))
             model.load_state_dict(ckpt["state_dict"])
             model.eval()
+            del ckpt
 
             class _WrappedHybrid(nn.Module):
                 def __init__(self, inner: nn.Module) -> None:
@@ -253,15 +283,21 @@ def explain_hybrid_soh_nn(
 
             wrapped = _WrappedHybrid(model).eval()
             proc_dir = resolve_path(cfg["paths"]["processed_dir"])
-            hi_df = pd.read_parquet(proc_dir / "nasa_hybrid_hi_dataset.parquet")
-            df_dev = hi_df[hi_df["split"] == "dev"]
+            req_cols = list(dict.fromkeys(["battery_id", "cycle_idx", "split", "soh_initial_pct", *feats]))
+            df_dev = pd.read_parquet(
+                proc_dir / "nasa_hybrid_hi_dataset.parquet",
+                columns=req_cols,
+                filters=[("split", "=", "dev")],
+            )
             X_dev, _, _, _, _ = build_causal_sequences(df_dev, feats, seq_len=seq_len, mean=mu, std=sd)
             step = max(1, len(X_dev) // 64)
-            bg = torch.from_numpy(X_dev[::step][:64])
+            bg = torch.from_numpy(np.ascontiguousarray(X_dev[::step][:64]))
+            del df_dev, X_dev
             with torch.no_grad():
                 base_val = float(wrapped(bg).mean().item())
             explainer = shap.GradientExplainer(wrapped, bg)
             _HYBRID_NN_CACHE[cache_key] = (wrapped, explainer, feats, seq_len, mu, sd, base_val)
+            gc.collect()
 
     wrapped, explainer, feats, seq_len, mu, sd, base_val = _HYBRID_NN_CACHE[cache_key]
     if isinstance(hi_sequence, pd.DataFrame):
@@ -308,6 +344,15 @@ def explain_hybrid_soh_nn(
     }
 
 
+def _get_pyplot() -> Any:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
 def compute_global_shap_and_plots(
     artifact_stem: str,
     df_test: pd.DataFrame,
@@ -343,6 +388,7 @@ def compute_global_shap_and_plots(
     (meta_dir / f"{artifact_stem}_shap_global.json").write_text(json.dumps(importance, indent=2), encoding="utf-8")
 
     # 1. SHAP Beeswarm Summary Plot
+    plt = _get_pyplot()
     plt.figure(figsize=(9, 5.5))
     shap.summary_plot(shap_arr, X_imp, max_display=12, show=False)
     plt.title(f"{title_prefix} — Global SHAP Summary ({artifact['model_name']})")
@@ -392,6 +438,7 @@ def compute_global_shap_and_plots(
 
 def generate_nasa_summary_plots() -> None:
     """Generate NASA battery degradation, impedance growth, and operational profile plots."""
+    plt = _get_pyplot()
     config = load_config()
     proc_dir = resolve_path(config["paths"]["processed_dir"])
     fig_dir = resolve_path(config["paths"]["figures_dir"])

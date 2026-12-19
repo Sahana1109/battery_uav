@@ -1,8 +1,9 @@
 """Backend service layer connecting FastAPI endpoints to NASA-only ML models, SHAP, NLP, and DB."""
-
 from __future__ import annotations
 
 from collections import OrderedDict
+import gc
+import os
 import threading
 from typing import Any
 
@@ -17,15 +18,49 @@ from backend.db.models import (
     ModelVersionRecord,
     PredictionHistory,
 )
-from src.evaluation.explainability import (
-    explain_isolation_forest_anomaly,
-    predict_interval_with_shap,
+from backend.services.physics_service import (
+    TS_PHYSICS_COLS,
+    evaluate_battery_physics_payload,
+    read_available_ts_cycles,
+    read_ts_cycle_slice,
 )
-from src.models.anomaly_model import detect_anomalies
-from src.models.maintenance_engine import evaluate_maintenance_status, evaluate_mission_readiness
 from src.models.model_registry import ModelRegistry
-from src.nlp.explanation_engine import generate_battery_intelligence_brief, generate_explanation
 from src.utils.config import load_config, resolve_path
+from src.utils.memory import release_unused_memory
+
+
+_TS_OVERVIEW_COLS = (
+    "Time",
+    "Voltage_measured",
+    "Current_measured",
+    "Temperature_measured",
+    "soc_cycle_pct",
+    "power_discharge_W",
+)
+_TS_HISTORY_COLS = (
+    "Time",
+    "Voltage_measured",
+    "Current_measured",
+    "Temperature_measured",
+    "power_discharge_W",
+    "cum_energy_Wh",
+    "soc_cycle_pct",
+)
+_TS_PHYSICS_COLS = TS_PHYSICS_COLS
+_TS_PREDICT_DISPLAY_COLS = (
+    "Time",
+    "Voltage_measured",
+    "Current_measured",
+    "Temperature_measured",
+    "power_discharge_W",
+    "cum_energy_Wh",
+    "horizon_time_s",
+    "target_future_voltage_V",
+    "target_future_current_A",
+    "target_future_power_W",
+    "target_remaining_energy_Wh",
+    "target_future_temp_degC",
+)
 
 
 def _clean_float(val: Any, digits: int = 4) -> float | None:
@@ -40,6 +75,9 @@ class NasaBatteryService:
 
     def __init__(self) -> None:
         self.config = load_config()
+        self._cloud_mode = os.getenv("DEPLOYMENT_MODE", "local").strip().lower() == "cloud"
+        self._response_cache_maxsize = 8 if self._cloud_mode else 256
+        self._ts_cycle_cache_maxsize = 8 if self._cloud_mode else 256
         self.proc_dir = resolve_path(self.config["paths"]["processed_dir"])
         self.reports_dir = resolve_path(self.config["paths"]["reports_dir"])
         self.registry = ModelRegistry()
@@ -51,9 +89,8 @@ class NasaBatteryService:
         self._cache_lock = threading.RLock()
         self._indexed = False
         self._cycles_by_id: dict[str, pd.DataFrame] = {}
-        self._ts_by_id: dict[str, pd.DataFrame] = {}
         self._ts_cycles_by_id: dict[str, list[int]] = {}
-        self._ts_by_id_cyc: dict[tuple[str, int], pd.DataFrame] = {}
+        self._ts_by_id_cyc: OrderedDict[tuple[str, int], pd.DataFrame] = OrderedDict()
         self._hi_by_id: dict[str, pd.DataFrame] = {}
         self._audit_by_id: dict[str, dict[str, Any]] = {}
         self._batteries_cache: list[dict[str, Any]] | None = None
@@ -76,41 +113,109 @@ class NasaBatteryService:
         cache: OrderedDict[tuple[Any, ...], dict[str, Any]],
         key: tuple[Any, ...],
         val: dict[str, Any],
-        maxsize: int = 256,
+        maxsize: int | None = None,
     ) -> dict[str, Any]:
+        limit = self._response_cache_maxsize if maxsize is None else maxsize
         with self._cache_lock:
             cache[key] = val
             cache.move_to_end(key)
-            while len(cache) > maxsize:
+            while len(cache) > limit:
                 cache.popitem(last=False)
             return val
 
+   
     def _ensure_indexed(self) -> None:
+        """Load lightweight battery summaries and indexes only."""
         if self._indexed:
             return
+
         with self._cache_lock:
             if self._indexed:
                 return
+
             cycs = self.cycles
-            ts = self.ts_feat
             hi = self.hi_df
             aud = self.audit
+
             for bid, grp in cycs.groupby("battery_id", sort=False):
-                self._cycles_by_id[str(bid)] = grp.sort_values("cycle_idx").reset_index(drop=True)
-            for bid, grp in ts.groupby("battery_id", sort=False):
-                bid_s = str(bid)
-                self._ts_by_id[bid_s] = grp
-                avail = sorted(int(c) for c in grp["cycle_idx"].unique())
-                self._ts_cycles_by_id[bid_s] = avail
-                for cyc_i, cgrp in grp.groupby("cycle_idx", sort=False):
-                    self._ts_by_id_cyc[(bid_s, int(cyc_i))] = cgrp.sort_values("Time").reset_index(drop=True)
+                self._cycles_by_id[str(bid)] = (
+                    grp.sort_values("cycle_idx").reset_index(drop=True)
+                )
+
             if not hi.empty:
                 for bid, grp in hi.groupby("battery_id", sort=False):
-                    self._hi_by_id[str(bid)] = grp.sort_values("cycle_idx").reset_index(drop=True)
+                    self._hi_by_id[str(bid)] = (
+                        grp.sort_values("cycle_idx").reset_index(drop=True)
+                    )
+
             if not aud.empty:
                 for r in aud.to_dict(orient="records"):
                     self._audit_by_id[str(r["battery_id"])] = r
+
+            self._cycles = None
+            self._hi_df = None
+            self._audit = None
+            if self._cloud_mode:
+                release_unused_memory()
             self._indexed = True
+
+
+    def _ts_shard_path(self, battery_id: str):
+        return self.proc_dir / "nasa_ts_by_battery" / f"{battery_id}.parquet"
+
+    def _get_available_ts_cycles(self, battery_id: str) -> list[int]:
+        """Return sorted cycle indices available in a battery's time-series shard without loading waveforms."""
+        self._ensure_indexed()
+        bid = str(battery_id)
+        with self._cache_lock:
+            cached = self._ts_cycles_by_id.get(bid)
+            if cached is not None:
+                return cached
+
+        available = read_available_ts_cycles(self.proc_dir, bid)
+        with self._cache_lock:
+            self._ts_cycles_by_id[bid] = available
+        return available
+
+    def _get_ts_cycle(
+        self,
+        battery_id: str,
+        cycle_idx: int,
+        columns: tuple[str, ...] | list[str],
+    ) -> pd.DataFrame:
+        """Load a single cycle slice via Parquet predicate pushdown and bounded LRU caching."""
+        bid = str(battery_id)
+        cyc_i = int(cycle_idx)
+        req_cols = list(dict.fromkeys(columns))
+        key = (bid, cyc_i)
+
+        with self._cache_lock:
+            cached = self._ts_by_id_cyc.get(key)
+            if cached is not None and all(c in cached.columns for c in req_cols):
+                self._ts_by_id_cyc.move_to_end(key)
+                return cached
+
+        df = read_ts_cycle_slice(self.proc_dir, bid, cyc_i, req_cols)
+        if df.empty and not self._ts_shard_path(bid).exists():
+            return pd.DataFrame()
+
+        with self._cache_lock:
+            self._ts_by_id_cyc[key] = df
+            self._ts_by_id_cyc.move_to_end(key)
+            while len(self._ts_by_id_cyc) > self._ts_cycle_cache_maxsize:
+                self._ts_by_id_cyc.popitem(last=False)
+        if self._cloud_mode:
+            import pyarrow as pa
+
+            pa.default_memory_pool().release_unused()
+        return df
+
+    def _ensure_timeseries_indexed(self, battery_ids: list[str]) -> None:
+        """Populate available cycle indices for the requested batteries without loading waveforms."""
+        self._ensure_indexed()
+        for battery_id in dict.fromkeys(str(bid) for bid in battery_ids):
+            self._get_available_ts_cycles(battery_id)
+
 
     def warm_up(self, db_factory: Any = None, stop_event: threading.Event | None = None) -> None:
         """Pre-load parquet indexes, ML models, SHAP explainers, and default B0007 caches."""
@@ -147,7 +252,7 @@ class NasaBatteryService:
         if self._pack_twin is None:
             from src.models.pack_twin import PackDigitalTwin
 
-            self._pack_twin = PackDigitalTwin()
+            self._pack_twin = PackDigitalTwin(registry=self.registry)
         return self._pack_twin
 
     @property
@@ -176,10 +281,17 @@ class NasaBatteryService:
             self._audit = pd.read_parquet(p) if p.exists() else pd.DataFrame()
         return self._audit
 
-    def seed_database(self, db: Session) -> None:
+    def seed_database(
+    self,
+    db: Session,
+    include_model_metadata: bool = True,
+) -> None:
+
+    
         if db.query(BatteryInfo).count() == 0:
-            latest = self.cycles.sort_values(["battery_id", "cycle_idx"]).groupby("battery_id").tail(1)
-            for row in latest.itertuples(index=False):
+            self._ensure_indexed()
+            for bid in sorted(self._cycles_by_id):
+                row = next(self._cycles_by_id[bid].iloc[-1:].itertuples(index=False))
                 db.add(BatteryInfo(
                     battery_id=str(row.battery_id),
                     dataset_source="nasa_pcoe",
@@ -195,7 +307,7 @@ class NasaBatteryService:
                 ))
             db.commit()
 
-        if db.query(ModelVersionRecord).count() == 0:
+        if include_model_metadata and db.query(ModelVersionRecord).count() == 0:
             status = self.registry.status_summary()
             for key, info in status.items():
                 if info.get("available"):
@@ -223,9 +335,9 @@ class NasaBatteryService:
         if self._batteries_cache is not None:
             return self._batteries_cache
         self._ensure_indexed()
-        latest = self.cycles.sort_values(["battery_id", "cycle_idx"]).groupby("battery_id").tail(1)
         out = []
-        for r in latest.itertuples(index=False):
+        for bid in sorted(self._cycles_by_id):
+            r = next(self._cycles_by_id[bid].iloc[-1:].itertuples(index=False))
             aud = self._audit_by_id.get(str(r.battery_id), {})
             out.append({
                 "battery_id": r.battery_id,
@@ -260,6 +372,7 @@ class NasaBatteryService:
         if cached is not None:
             return cached
         cycs = self._get_battery_cycles(battery_id)
+        avail = self._get_available_ts_cycles(battery_id)
         if cycle_idx is not None:
             match = cycs[cycs["cycle_idx"] == cycle_idx]
             if match.empty:
@@ -269,11 +382,9 @@ class NasaBatteryService:
             row = cycs.iloc[-1]
 
         sel_cyc = int(row["cycle_idx"])
-        ts_cyc = self._ts_by_id_cyc.get((battery_id, sel_cyc), pd.DataFrame())
-        if ts_cyc.empty:
-            avail = self._ts_cycles_by_id.get(battery_id, [])
-            if avail:
-                ts_cyc = self._ts_by_id_cyc.get((battery_id, avail[-1]), pd.DataFrame())
+        ts_cyc = self._get_ts_cycle(battery_id, sel_cyc, _TS_OVERVIEW_COLS) if sel_cyc in avail else pd.DataFrame()
+        if ts_cyc.empty and avail:
+            ts_cyc = self._get_ts_cycle(battery_id, avail[-1], _TS_OVERVIEW_COLS)
 
         ts_sample = None
         if not ts_cyc.empty:
@@ -351,10 +462,10 @@ class NasaBatteryService:
         if cached is not None:
             return cached
         cycs = self._get_battery_cycles(battery_id)
-        avail_cycles = self._ts_cycles_by_id.get(battery_id, [])
+        avail_cycles = self._get_available_ts_cycles(battery_id)
 
         target_cyc = cycle_idx if (cycle_idx is not None and cycle_idx in avail_cycles) else (avail_cycles[-1] if avail_cycles else None)
-        ts_sub = self._ts_by_id_cyc.get((battery_id, target_cyc), pd.DataFrame()) if target_cyc is not None else pd.DataFrame()
+        ts_sub = self._get_ts_cycle(battery_id, target_cyc, _TS_HISTORY_COLS) if target_cyc is not None else pd.DataFrame()
 
         res = {
             "battery_id": battery_id,
@@ -411,7 +522,6 @@ class NasaBatteryService:
         cached = self._lru_get(self._predict_cache, cache_key)
         if cached is not None:
             return cached
-
         cycs = self._get_battery_cycles(battery_id)
         if cycle_idx is not None:
             match = cycs[cycs["cycle_idx"] == cycle_idx]
@@ -431,6 +541,8 @@ class NasaBatteryService:
             cap_pred = {"available": False, "reason": "Battery belongs to B0049-B0052 software-crash cohort with corrupted records."}
             rul_pred = {"available": False, "reason": "RUL cannot be determined reliably for the B0049-B0052 software-crash cohort."}
         else:
+            from src.evaluation.explainability import predict_interval_with_shap
+
             soh_res, soh_shap = predict_interval_with_shap(self.registry.load("soh"), cyc_feats, top_k=6)
             soh_pred = {
                 "available": True,
@@ -444,7 +556,14 @@ class NasaBatteryService:
                 "shap_explanation": soh_shap,
             }
 
-            cap_res, cap_shap = predict_interval_with_shap(self.registry.load("capacity"), cyc_feats, top_k=6)
+            cap_art = self.registry.load("capacity")
+            cap_res, cap_shap = predict_interval_with_shap(
+                cap_art, cyc_feats, top_k=6, cache_explainer=not self._cloud_mode
+            )
+            if self._cloud_mode:
+                del cap_art
+                self.registry.evict("capacity")
+                release_unused_memory()
             cap_pred = {
                 "available": True,
                 "current_capacity_Ah": _clean_float(row["capacity_Ah"], 4),
@@ -486,7 +605,7 @@ class NasaBatteryService:
                 }
 
         # 2. Operational Waveform Predictions (Voltage, Current, Power, Energy, Temperature)
-        avail_op = self._ts_cycles_by_id.get(battery_id, [])
+        avail_op = self._get_available_ts_cycles(battery_id)
         row_cyc = int(row["cycle_idx"])
         op_cycle = row_cyc if row_cyc in avail_op else (avail_op[-1] if avail_op else None)
 
@@ -494,17 +613,32 @@ class NasaBatteryService:
         op_trajectory: list[dict[str, Any]] = []
 
         if op_cycle is not None:
-            cyc_ts = self._ts_by_id_cyc[(battery_id, op_cycle)]
+            v_art = self.registry.load("voltage")
+            i_art = self.registry.load("current")
+            p_art = self.registry.load("power")
+            e_art = self.registry.load("energy")
+            t_art = self.registry.load("temperature")
+            pred_cols = list(dict.fromkeys([
+                *_TS_PREDICT_DISPLAY_COLS,
+                *v_art["feature_cols"],
+                *i_art["feature_cols"],
+                *p_art["feature_cols"],
+                *e_art["feature_cols"],
+                *t_art["feature_cols"],
+            ]))
+            cyc_ts = self._get_ts_cycle(battery_id, op_cycle, pred_cols)
             idx = step_index if step_index is not None else len(cyc_ts) // 2
             idx = max(0, min(idx, len(cyc_ts) - 1))
             ts_row = cyc_ts.iloc[idx].to_dict()
             h_sec = float(ts_row.get("horizon_time_s", 115.0))
 
-            v_res, v_shap = predict_interval_with_shap(self.registry.load("voltage"), ts_row, top_k=5)
-            i_res, i_shap = predict_interval_with_shap(self.registry.load("current"), ts_row, top_k=5)
-            p_res, p_shap = predict_interval_with_shap(self.registry.load("power"), ts_row, top_k=5)
-            e_res, e_shap = predict_interval_with_shap(self.registry.load("energy"), ts_row, top_k=5)
-            t_res, t_shap = predict_interval_with_shap(self.registry.load("temperature"), ts_row, top_k=5)
+            v_res, v_shap = predict_interval_with_shap(v_art, ts_row, top_k=5)
+            i_res, i_shap = predict_interval_with_shap(
+                i_art, ts_row, top_k=5, cache_explainer=not self._cloud_mode
+            )
+            p_res, p_shap = predict_interval_with_shap(p_art, ts_row, top_k=5)
+            e_res, e_shap = predict_interval_with_shap(e_art, ts_row, top_k=5)
+            t_res, t_shap = predict_interval_with_shap(t_art, ts_row, top_k=5)
 
             op_forecast = {
                 "available": True,
@@ -563,11 +697,6 @@ class NasaBatteryService:
             # Sampled actual vs predicted waveform overlay across the cycle (up to 60 points)
             sample_idx = np.linspace(0, len(cyc_ts) - 1, min(60, len(cyc_ts)), dtype=int)
             sub_df = cyc_ts.iloc[sample_idx].copy()
-            v_art = self.registry.load("voltage")
-            i_art = self.registry.load("current")
-            p_art = self.registry.load("power")
-            e_art = self.registry.load("energy")
-            t_art = self.registry.load("temperature")
 
             X_sub = sub_df[v_art["feature_cols"]]
             pv = v_art["pipeline"].predict(X_sub)
@@ -575,6 +704,9 @@ class NasaBatteryService:
             pp = np.maximum(p_art["pipeline"].predict(X_sub), 0.0)
             pe = np.maximum(e_art["pipeline"].predict(X_sub), 0.0)
             pt = t_art["pipeline"].predict(X_sub)
+            if self._cloud_mode:
+                del i_art
+                self.registry.evict("current")
 
             for k, r_ts in enumerate(sub_df.itertuples(index=False)):
                 op_trajectory.append({
@@ -593,6 +725,13 @@ class NasaBatteryService:
 
         # 3. Hybrid Anomaly Detection, SHAP Attribution, Predictive Maintenance, Readiness & NLP
         anom_art = self.registry.load("anomaly") if self.registry.is_available("anomaly") else None
+        from src.models.anomaly_model import detect_anomalies
+        from src.evaluation.explainability import explain_isolation_forest_anomaly
+        from src.models.maintenance_engine import (
+            evaluate_maintenance_status,
+            evaluate_mission_readiness,
+        )
+
         anom = detect_anomalies(row, anom_art)
         if anom_art is not None:
             anom["shap_explanation"] = explain_isolation_forest_anomaly(anom_art, row, top_k=8)
@@ -672,6 +811,8 @@ class NasaBatteryService:
                 "upper_bound": op_forecast["temperature"]["upper_bound"],
             }
 
+        from src.nlp.explanation_engine import generate_battery_intelligence_brief
+
         brief = generate_battery_intelligence_brief(
             health_payload=health_payload,
             rul_payload=rul_payload,
@@ -740,6 +881,8 @@ class NasaBatteryService:
             "readiness": readiness,
             "intelligence_brief": brief,
         }
+        if self._cloud_mode:
+            release_unused_memory()
         return self._lru_set(self._predict_cache, cache_key, res)
 
     def get_model_performance(self) -> dict[str, Any]:
@@ -761,45 +904,20 @@ class NasaBatteryService:
         cached = self._lru_get(self._physics_cache, cache_key)
         if cached is not None:
             return cached
-
         cycs = self._get_battery_cycles(battery_id)
-        if bool(cycs.iloc[-1].get("is_crashed_cohort", False)):
-            res = {
-                "battery_id": battery_id,
-                "available": False,
-                "reason": "Battery belongs to B0049-B0052 software-crash cohort.",
-            }
-            return self._lru_set(self._physics_cache, cache_key, res)
-
-        clean_cycs = cycs[cycs["is_clean_cycle"]].sort_values("cycle_idx")
-        if cycle_idx is not None:
-            clean_cycs = clean_cycs[clean_cycs["cycle_idx"] <= cycle_idx]
-        if clean_cycs.empty:
-            raise KeyError(f"No clean cycles available for {battery_id}.")
-
-        avail_cyc = self._ts_cycles_by_id.get(battery_id, [])
-        if not avail_cyc:
-            raise KeyError(f"No clean discharge waveform available for {battery_id}.")
-        target_cyc = int(clean_cycs.iloc[-1]["cycle_idx"])
-        if target_cyc not in avail_cyc:
-            target_cyc = max(c for c in avail_cyc if c <= target_cyc) if any(c <= target_cyc for c in avail_cyc) else avail_cyc[-1]
-
-        ts_cyc = self._ts_by_id_cyc[(battery_id, target_cyc)]
-        hi_bat = self._hi_by_id.get(battery_id)
-        hi_sub = hi_bat[hi_bat["cycle_idx"] <= target_cyc] if hi_bat is not None and not hi_bat.empty else pd.DataFrame()
-        res = self.pack_twin.evaluate_cell_physics(
-            ts_cycle=ts_cyc,
-            cycles_history=clean_cycs,
-            hi_history=hi_sub,
+        out = evaluate_battery_physics_payload(
+            battery_id=battery_id,
+            cycs=cycs,
+            hi_bat=self._hi_by_id.get(battery_id),
+            avail_cyc=self._get_available_ts_cycles(battery_id),
+            ts_loader=lambda cyc: self._get_ts_cycle(battery_id, cyc, _TS_PHYSICS_COLS),
+            pack_twin=self.pack_twin,
+            config=self.config,
+            cycle_idx=cycle_idx,
             n_particles=n_particles,
-            coulomb_drift_threshold_pct=float(self.config["modeling"].get("ekf_coulomb_drift_threshold_pct", 12.0)),
         )
-        out = {
-            "battery_id": battery_id,
-            "cycle_idx": target_cyc,
-            "available": True,
-            **res,
-        }
+        if self._cloud_mode:
+            release_unused_memory()
         return self._lru_set(self._physics_cache, cache_key, out)
 
     def evaluate_pack_diagnostics(
@@ -820,7 +938,7 @@ class NasaBatteryService:
         c4_bid = battery_id if battery_id else "B0018"
         c4_cycs = self._get_battery_cycles(c4_bid)
         quarantine_notice: str | None = None
-        if bool(c4_cycs.iloc[-1].get("is_crashed_cohort", False)) or not self._ts_cycles_by_id.get(c4_bid):
+        if bool(c4_cycs.iloc[-1].get("is_crashed_cohort", False)) or not self._get_available_ts_cycles(c4_bid):
             c4_bid = "B0018"
             c4_cycs = self._get_battery_cycles(c4_bid)
             if requested_bid:
@@ -837,15 +955,18 @@ class NasaBatteryService:
             cohort_pool = ("B0029", "B0030", "B0031", "B0032", "B0039")
         else:
             cohort_pool = ("B0005", "B0006", "B0007", "B0018")
-
-        peers = [
-            b for b in cohort_pool
-            if b != c4_bid and self._ts_cycles_by_id.get(b)
-        ]
+        peers: list[str] = []
+        for b in cohort_pool:
+            if b != c4_bid and self._get_available_ts_cycles(b):
+                peers.append(b)
+                if len(peers) == 3:
+                    break
         if len(peers) < 3:
             for b in ("B0005", "B0006", "B0007", "B0018"):
-                if b != c4_bid and b not in peers:
+                if b != c4_bid and b not in peers and self._get_available_ts_cycles(b):
                     peers.append(b)
+                    if len(peers) == 3:
+                        break
         peers = peers[:3]
 
         pack_source_map = {"C1": peers[0], "C2": peers[1], "C3": peers[2], "C4": c4_bid}
@@ -867,7 +988,7 @@ class NasaBatteryService:
 
         for cell_id, bid in pack_source_map.items():
             cycs = self._get_battery_cycles(bid)
-            avail_ts_cycles = self._ts_cycles_by_id.get(bid, [])
+            avail_ts_cycles = self._get_available_ts_cycles(bid)
             clean_all = cycs[cycs["is_clean_cycle"]].sort_values("cycle_idx")
             max_bat_cyc = max(1, int(clean_all.iloc[-1]["cycle_idx"]))
 
@@ -884,7 +1005,7 @@ class NasaBatteryService:
             if clean_cycs.empty:
                 clean_cycs = clean_all.head(1)
 
-            ts_bat = self._ts_by_id_cyc.get((bid, target_cyc), pd.DataFrame()).copy()
+            ts_bat = self._get_ts_cycle(bid, target_cyc, _TS_PHYSICS_COLS).copy()
             # Trim trailing post-discharge relaxation rest & deep lab cutoff tail (< 2.95 V)
             if len(ts_bat) >= 40:
                 act_idx = np.where(ts_bat["Current_measured"].abs() >= 0.15)[0]

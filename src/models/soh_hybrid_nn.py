@@ -428,6 +428,7 @@ def predict_hybrid_soh_sequence(
     checkpoint_path: Path | None = None,
 ) -> float:
     """Run inference with exported soh_hybrid_nn.pt on a causal HI window (or single row)."""
+    torch.set_num_threads(1)
     cfg = load_config()
     p = checkpoint_path or resolve_path(cfg.get("paths", {}).get("soh_hybrid_nn_path", "artifacts/models/soh_hybrid_nn.pt"))
     ckpt = torch.load(p, map_location="cpu", weights_only=False)

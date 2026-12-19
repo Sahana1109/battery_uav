@@ -1,0 +1,971 @@
+{
+  "schema_version": 1,
+  "models": {
+    "soh": {
+      "file_size": 243051,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Future SoH Forecasting",
+        "model_name": "XGBoost",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:24:22.216268+00:00",
+        "metrics": {
+          "train_mae": 1.3785,
+          "val_mae": 3.4477,
+          "test_mae": 1.8504,
+          "test_rmse": 2.4092,
+          "test_r2": 0.9108,
+          "test_mape_pct": 2.251,
+          "conformal_coverage": 0.9943848902501277,
+          "conformal_mean_width": 14.865480217119973,
+          "residual_stats": {
+            "mean": 0.9516,
+            "std": 2.2133,
+            "p05": -2.7471,
+            "p50": 0.8712,
+            "p95": 4.7576
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 7.491489793478223,
+        "train_groups": 22,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": null,
+        "global_shap_importance": [
+          {
+            "feature": "soh_initial_pct",
+            "mean_abs_shap": 2.8755
+          },
+          {
+            "feature": "capacity_fade_initial_Ah",
+            "mean_abs_shap": 1.9145
+          },
+          {
+            "feature": "horizon_cycles",
+            "mean_abs_shap": 1.5576
+          },
+          {
+            "feature": "last_Re_mOhm",
+            "mean_abs_shap": 1.088
+          },
+          {
+            "feature": "rolling3_soh_mean",
+            "mean_abs_shap": 0.8168
+          },
+          {
+            "feature": "prev_soh_initial_pct",
+            "mean_abs_shap": 0.805
+          },
+          {
+            "feature": "capacity_fade_rate_per_cycle",
+            "mean_abs_shap": 0.3024
+          },
+          {
+            "feature": "mean_temp_degC",
+            "mean_abs_shap": 0.2982
+          },
+          {
+            "feature": "rolling3_soh_std",
+            "mean_abs_shap": 0.2678
+          },
+          {
+            "feature": "max_power_W",
+            "mean_abs_shap": 0.2431
+          },
+          {
+            "feature": "elapsed_days",
+            "mean_abs_shap": 0.2331
+          },
+          {
+            "feature": "voltage_drop_V",
+            "mean_abs_shap": 0.1896
+          },
+          {
+            "feature": "end_voltage_V",
+            "mean_abs_shap": 0.1824
+          },
+          {
+            "feature": "mean_discharge_current_A",
+            "mean_abs_shap": 0.1382
+          },
+          {
+            "feature": "duration_s",
+            "mean_abs_shap": 0.1104
+          }
+        ]
+      }
+    },
+    "capacity": {
+      "file_size": 13211988,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Capacity Degradation Forecasting",
+        "model_name": "RandomForest",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:26:14.446628+00:00",
+        "metrics": {
+          "train_mae": 0.023,
+          "val_mae": 0.0729,
+          "test_mae": 0.0344,
+          "test_rmse": 0.0441,
+          "test_r2": 0.9676,
+          "test_mape_pct": 2.457,
+          "conformal_coverage": 0.9979581419091373,
+          "conformal_mean_width": 0.30627899366075034,
+          "residual_stats": {
+            "mean": 0.0029,
+            "std": 0.044,
+            "p05": -0.0756,
+            "p50": 0.0073,
+            "p95": 0.0702
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 0.1531394968303752,
+        "train_groups": 22,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": null,
+        "global_shap_importance": [
+          {
+            "feature": "capacity_fade_nominal_Ah",
+            "mean_abs_shap": 0.0332
+          },
+          {
+            "feature": "soh_nominal_pct",
+            "mean_abs_shap": 0.0326
+          },
+          {
+            "feature": "capacity_Ah",
+            "mean_abs_shap": 0.032
+          },
+          {
+            "feature": "ambient_temperature",
+            "mean_abs_shap": 0.0224
+          },
+          {
+            "feature": "mean_temp_degC",
+            "mean_abs_shap": 0.0206
+          },
+          {
+            "feature": "total_energy_Wh",
+            "mean_abs_shap": 0.0202
+          },
+          {
+            "feature": "horizon_cycles",
+            "mean_abs_shap": 0.0132
+          },
+          {
+            "feature": "initial_cap_Ah",
+            "mean_abs_shap": 0.0118
+          },
+          {
+            "feature": "last_Rct_mOhm",
+            "mean_abs_shap": 0.0112
+          },
+          {
+            "feature": "max_power_W",
+            "mean_abs_shap": 0.0112
+          },
+          {
+            "feature": "max_temp_degC",
+            "mean_abs_shap": 0.0107
+          },
+          {
+            "feature": "end_voltage_V",
+            "mean_abs_shap": 0.008
+          },
+          {
+            "feature": "rolling3_soh_mean",
+            "mean_abs_shap": 0.0066
+          },
+          {
+            "feature": "voltage_drop_V",
+            "mean_abs_shap": 0.005
+          },
+          {
+            "feature": "soh_initial_pct",
+            "mean_abs_shap": 0.0047
+          }
+        ]
+      }
+    },
+    "rul": {
+      "file_size": 298032,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA RUL Prediction (Cycles to 80% Initial Cap)",
+        "model_name": "RandomForest",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T11:51:31.494848+00:00",
+        "metrics": {
+          "train_mae": 6.0713,
+          "val_mae": 21.5304,
+          "test_mae": 16.8026,
+          "test_rmse": 19.9407,
+          "test_r2": 0.6334,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.940809968847352,
+          "conformal_mean_width": 66.26441613095632,
+          "residual_stats": {
+            "mean": 8.6512,
+            "std": 17.9663,
+            "p05": -17.0006,
+            "p50": 10.5723,
+            "p95": 40.3496
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 38.41623363827947,
+        "train_groups": 11,
+        "test_groups": 5,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": {
+          "uncensored_cells_total": 16,
+          "censored_cells_total": 14,
+          "censored_rows": 633,
+          "point_consistency_rate": 0.6019,
+          "upper_bound_consistency_rate": 0.7567
+        },
+        "chronological_metrics": null,
+        "global_shap_importance": [
+          {
+            "feature": "soh_initial_pct",
+            "mean_abs_shap": 3.8491
+          },
+          {
+            "feature": "elapsed_days",
+            "mean_abs_shap": 3.3748
+          },
+          {
+            "feature": "last_Rct_mOhm",
+            "mean_abs_shap": 3.2924
+          },
+          {
+            "feature": "mean_discharge_current_A",
+            "mean_abs_shap": 2.7593
+          },
+          {
+            "feature": "rolling3_soh_mean",
+            "mean_abs_shap": 2.3089
+          },
+          {
+            "feature": "capacity_fade_initial_Ah",
+            "mean_abs_shap": 2.2646
+          },
+          {
+            "feature": "cycle_idx",
+            "mean_abs_shap": 2.1457
+          },
+          {
+            "feature": "prev_soh_initial_pct",
+            "mean_abs_shap": 2.0752
+          },
+          {
+            "feature": "mean_power_W",
+            "mean_abs_shap": 2.016
+          },
+          {
+            "feature": "max_power_W",
+            "mean_abs_shap": 1.291
+          },
+          {
+            "feature": "rct_growth_pct",
+            "mean_abs_shap": 1.2601
+          },
+          {
+            "feature": "re_growth_pct",
+            "mean_abs_shap": 0.8228
+          },
+          {
+            "feature": "max_temp_degC",
+            "mean_abs_shap": 0.7396
+          },
+          {
+            "feature": "soh_nominal_pct",
+            "mean_abs_shap": 0.7074
+          },
+          {
+            "feature": "capacity_Ah",
+            "mean_abs_shap": 0.5924
+          }
+        ]
+      }
+    },
+    "voltage": {
+      "file_size": 218683,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Voltage Forecasting (V) (Unseen Cells)",
+        "model_name": "XGBoost",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:30:33.346261+00:00",
+        "metrics": {
+          "train_mae": 0.0258,
+          "val_mae": 0.0403,
+          "test_mae": 0.0311,
+          "test_rmse": 0.1072,
+          "test_r2": 0.8181,
+          "test_mape_pct": 0.961,
+          "conformal_coverage": 0.9229344644243981,
+          "conformal_mean_width": 0.12125630987626757,
+          "residual_stats": {
+            "mean": 0.0101,
+            "std": 0.1067,
+            "p05": -0.0403,
+            "p50": 0.0048,
+            "p95": 0.0552
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 0.06062815493813378,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": {
+          "train_mae": 0.0074,
+          "val_mae": 0.0149,
+          "test_mae": 0.0188,
+          "test_rmse": 0.0647,
+          "test_r2": 0.953,
+          "test_mape_pct": 0.636,
+          "conformal_coverage": 0.8618773157678057,
+          "conformal_mean_width": 0.03697257663919019,
+          "residual_stats": {
+            "mean": -0.0031,
+            "std": 0.0647,
+            "p05": -0.0356,
+            "p50": -0.0015,
+            "p95": 0.0163
+          }
+        },
+        "global_shap_importance": [
+          {
+            "feature": "Voltage_measured",
+            "mean_abs_shap": 0.1701
+          },
+          {
+            "feature": "voltage_roll5_mean_V",
+            "mean_abs_shap": 0.0248
+          },
+          {
+            "feature": "dV_dt_V_per_s",
+            "mean_abs_shap": 0.0121
+          },
+          {
+            "feature": "dP_dt_W_per_s",
+            "mean_abs_shap": 0.0042
+          },
+          {
+            "feature": "voltage_lag1_V",
+            "mean_abs_shap": 0.0039
+          },
+          {
+            "feature": "cycle_soh_nominal_pct",
+            "mean_abs_shap": 0.0028
+          },
+          {
+            "feature": "Current_measured",
+            "mean_abs_shap": 0.0027
+          },
+          {
+            "feature": "soc_cycle_pct",
+            "mean_abs_shap": 0.0024
+          },
+          {
+            "feature": "power_discharge_W",
+            "mean_abs_shap": 0.0016
+          },
+          {
+            "feature": "power_roll5_std_W",
+            "mean_abs_shap": 0.0016
+          },
+          {
+            "feature": "power_lag5_W",
+            "mean_abs_shap": 0.0012
+          },
+          {
+            "feature": "temp_roll5_mean_degC",
+            "mean_abs_shap": 0.001
+          },
+          {
+            "feature": "dt_s",
+            "mean_abs_shap": 0.0008
+          },
+          {
+            "feature": "power_lag2_W",
+            "mean_abs_shap": 0.0008
+          },
+          {
+            "feature": "temp_lag1_degC",
+            "mean_abs_shap": 0.0007
+          }
+        ]
+      }
+    },
+    "current": {
+      "file_size": 10123340,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Current Forecasting (A) (Unseen Cells)",
+        "model_name": "RandomForest",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:34:57.221008+00:00",
+        "metrics": {
+          "train_mae": 0.0099,
+          "val_mae": 0.0794,
+          "test_mae": 0.0977,
+          "test_rmse": 0.2759,
+          "test_r2": 0.8506,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.8692872931477388,
+          "conformal_mean_width": 0.2652986515901423,
+          "residual_stats": {
+            "mean": -0.061,
+            "std": 0.2691,
+            "p05": -0.6941,
+            "p50": 0.0023,
+            "p95": 0.0136
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 0.13264932579507116,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": {
+          "train_mae": 0.0151,
+          "val_mae": 0.0256,
+          "test_mae": 0.0396,
+          "test_rmse": 0.1784,
+          "test_r2": 0.9725,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.8797859201317415,
+          "conformal_mean_width": 0.03715597253557324,
+          "residual_stats": {
+            "mean": 0.01,
+            "std": 0.1781,
+            "p05": -0.0564,
+            "p50": 0.0001,
+            "p95": 0.0125
+          }
+        },
+        "global_shap_importance": [
+          {
+            "feature": "power_roll5_mean_W",
+            "mean_abs_shap": 0.1423
+          },
+          {
+            "feature": "soc_cycle_pct",
+            "mean_abs_shap": 0.1022
+          },
+          {
+            "feature": "Current_measured",
+            "mean_abs_shap": 0.0901
+          },
+          {
+            "feature": "power_discharge_W",
+            "mean_abs_shap": 0.0861
+          },
+          {
+            "feature": "power_lag2_W",
+            "mean_abs_shap": 0.0543
+          },
+          {
+            "feature": "power_lag1_W",
+            "mean_abs_shap": 0.0494
+          },
+          {
+            "feature": "dV_dt_V_per_s",
+            "mean_abs_shap": 0.0383
+          },
+          {
+            "feature": "current_lag1_A",
+            "mean_abs_shap": 0.0295
+          },
+          {
+            "feature": "dP_dt_W_per_s",
+            "mean_abs_shap": 0.0201
+          },
+          {
+            "feature": "power_roll5_std_W",
+            "mean_abs_shap": 0.0181
+          },
+          {
+            "feature": "power_lag5_W",
+            "mean_abs_shap": 0.0179
+          },
+          {
+            "feature": "Time",
+            "mean_abs_shap": 0.0173
+          },
+          {
+            "feature": "dI_dt_A_per_s",
+            "mean_abs_shap": 0.0116
+          },
+          {
+            "feature": "voltage_lag1_V",
+            "mean_abs_shap": 0.0068
+          },
+          {
+            "feature": "Voltage_measured",
+            "mean_abs_shap": 0.0062
+          }
+        ]
+      }
+    },
+    "power": {
+      "file_size": 355777,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Power Forecasting (W) (Unseen Cells)",
+        "model_name": "LightGBM",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:39:50.836842+00:00",
+        "metrics": {
+          "train_mae": 0.0331,
+          "val_mae": 0.1989,
+          "test_mae": 0.1902,
+          "test_rmse": 0.6165,
+          "test_r2": 0.9376,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.8693470338729912,
+          "conformal_mean_width": 0.5438584779775145,
+          "residual_stats": {
+            "mean": 0.0986,
+            "std": 0.6086,
+            "p05": -0.0532,
+            "p50": 0.0016,
+            "p95": 0.8737
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 0.27921979132485664,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": {
+          "train_mae": 0.0351,
+          "val_mae": 0.0748,
+          "test_mae": 0.0995,
+          "test_rmse": 0.3703,
+          "test_r2": 0.9889,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.8378962536023055,
+          "conformal_mean_width": 0.22204023708756393,
+          "residual_stats": {
+            "mean": 0.0189,
+            "std": 0.3698,
+            "p05": -0.0721,
+            "p50": 0.0026,
+            "p95": 0.1929
+          }
+        },
+        "global_shap_importance": [
+          {
+            "feature": "power_discharge_W",
+            "mean_abs_shap": 1.7037
+          },
+          {
+            "feature": "soc_cycle_pct",
+            "mean_abs_shap": 0.1427
+          },
+          {
+            "feature": "Voltage_measured",
+            "mean_abs_shap": 0.0812
+          },
+          {
+            "feature": "power_roll5_std_W",
+            "mean_abs_shap": 0.0733
+          },
+          {
+            "feature": "Current_measured",
+            "mean_abs_shap": 0.0661
+          },
+          {
+            "feature": "dV_dt_V_per_s",
+            "mean_abs_shap": 0.0567
+          },
+          {
+            "feature": "power_lag2_W",
+            "mean_abs_shap": 0.0408
+          },
+          {
+            "feature": "power_lag1_W",
+            "mean_abs_shap": 0.0374
+          },
+          {
+            "feature": "power_roll5_mean_W",
+            "mean_abs_shap": 0.0372
+          },
+          {
+            "feature": "dP_dt_W_per_s",
+            "mean_abs_shap": 0.0291
+          },
+          {
+            "feature": "voltage_lag1_V",
+            "mean_abs_shap": 0.0282
+          },
+          {
+            "feature": "power_lag5_W",
+            "mean_abs_shap": 0.0249
+          },
+          {
+            "feature": "last_Rct_mOhm",
+            "mean_abs_shap": 0.0228
+          },
+          {
+            "feature": "Time",
+            "mean_abs_shap": 0.0216
+          },
+          {
+            "feature": "dt_s",
+            "mean_abs_shap": 0.0181
+          }
+        ]
+      }
+    },
+    "energy": {
+      "file_size": 363745,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Remaining Cycle Energy (Wh) (Unseen Cells)",
+        "model_name": "LightGBM",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:44:25.331165+00:00",
+        "metrics": {
+          "train_mae": 0.0273,
+          "val_mae": 0.1375,
+          "test_mae": 0.0682,
+          "test_rmse": 0.0916,
+          "test_r2": 0.9969,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.9991636298464663,
+          "conformal_mean_width": 0.7440303611284803,
+          "residual_stats": {
+            "mean": -0.0303,
+            "std": 0.0864,
+            "p05": -0.1824,
+            "p50": -0.0189,
+            "p95": 0.0902
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 0.38444753244418584,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": {
+          "train_mae": 0.0369,
+          "val_mae": 0.06,
+          "test_mae": 0.0785,
+          "test_rmse": 0.105,
+          "test_r2": 0.9951,
+          "test_mape_pct": null,
+          "conformal_coverage": 0.8250308769040757,
+          "conformal_mean_width": 0.2620622676834287,
+          "residual_stats": {
+            "mean": 0.0069,
+            "std": 0.1048,
+            "p05": -0.1711,
+            "p50": 0.0053,
+            "p95": 0.1787
+          }
+        },
+        "global_shap_importance": [
+          {
+            "feature": "soc_cycle_pct",
+            "mean_abs_shap": 1.2181
+          },
+          {
+            "feature": "voltage_roll5_mean_V",
+            "mean_abs_shap": 0.251
+          },
+          {
+            "feature": "cycle_soh_nominal_pct",
+            "mean_abs_shap": 0.1744
+          },
+          {
+            "feature": "power_roll5_mean_W",
+            "mean_abs_shap": 0.0262
+          },
+          {
+            "feature": "voltage_lag1_V",
+            "mean_abs_shap": 0.0229
+          },
+          {
+            "feature": "last_Re_mOhm",
+            "mean_abs_shap": 0.0228
+          },
+          {
+            "feature": "power_lag2_W",
+            "mean_abs_shap": 0.0225
+          },
+          {
+            "feature": "power_discharge_W",
+            "mean_abs_shap": 0.0198
+          },
+          {
+            "feature": "cycle_soh_initial_pct",
+            "mean_abs_shap": 0.0169
+          },
+          {
+            "feature": "cycle_idx",
+            "mean_abs_shap": 0.0115
+          },
+          {
+            "feature": "Voltage_measured",
+            "mean_abs_shap": 0.0113
+          },
+          {
+            "feature": "Time",
+            "mean_abs_shap": 0.0102
+          },
+          {
+            "feature": "current_lag1_A",
+            "mean_abs_shap": 0.0098
+          },
+          {
+            "feature": "Current_measured",
+            "mean_abs_shap": 0.0094
+          },
+          {
+            "feature": "temp_roll5_mean_degC",
+            "mean_abs_shap": 0.0065
+          }
+        ]
+      }
+    },
+    "temperature": {
+      "file_size": 363715,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Temperature Forecasting (degC) (Unseen Cells)",
+        "model_name": "XGBoost",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T06:48:41.442679+00:00",
+        "metrics": {
+          "train_mae": 0.2186,
+          "val_mae": 0.4418,
+          "test_mae": 0.2545,
+          "test_rmse": 0.4179,
+          "test_r2": 0.9988,
+          "test_mape_pct": 1.787,
+          "conformal_coverage": 0.9600334548061413,
+          "conformal_mean_width": 2.0221663814903508,
+          "residual_stats": {
+            "mean": -0.006,
+            "std": 0.4179,
+            "p05": -0.634,
+            "p50": 0.0224,
+            "p95": 0.5456
+          }
+        },
+        "conformal_alpha": 0.1,
+        "conformal_half_width": 1.0110831907451754,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": {
+          "train_mae": 0.1569,
+          "val_mae": 0.2104,
+          "test_mae": 0.2728,
+          "test_rmse": 0.4562,
+          "test_r2": 0.999,
+          "test_mape_pct": 2.116,
+          "conformal_coverage": 0.8469534787978592,
+          "conformal_mean_width": 0.9242749320857939,
+          "residual_stats": {
+            "mean": 0.0375,
+            "std": 0.4546,
+            "p05": -0.7164,
+            "p50": 0.0547,
+            "p95": 0.5942
+          }
+        },
+        "global_shap_importance": [
+          {
+            "feature": "Temperature_measured",
+            "mean_abs_shap": 6.0492
+          },
+          {
+            "feature": "temp_lag1_degC",
+            "mean_abs_shap": 1.3646
+          },
+          {
+            "feature": "temp_roll5_mean_degC",
+            "mean_abs_shap": 1.0736
+          },
+          {
+            "feature": "ambient_temperature",
+            "mean_abs_shap": 1.068
+          },
+          {
+            "feature": "Voltage_measured",
+            "mean_abs_shap": 0.186
+          },
+          {
+            "feature": "dT_dt_degC_per_s",
+            "mean_abs_shap": 0.1012
+          },
+          {
+            "feature": "power_discharge_W",
+            "mean_abs_shap": 0.1007
+          },
+          {
+            "feature": "power_roll5_mean_W",
+            "mean_abs_shap": 0.0844
+          },
+          {
+            "feature": "soc_cycle_pct",
+            "mean_abs_shap": 0.0551
+          },
+          {
+            "feature": "voltage_lag1_V",
+            "mean_abs_shap": 0.0507
+          },
+          {
+            "feature": "last_Rct_mOhm",
+            "mean_abs_shap": 0.0468
+          },
+          {
+            "feature": "Current_measured",
+            "mean_abs_shap": 0.0446
+          },
+          {
+            "feature": "power_lag5_W",
+            "mean_abs_shap": 0.0355
+          },
+          {
+            "feature": "power_lag1_W",
+            "mean_abs_shap": 0.0351
+          },
+          {
+            "feature": "cum_energy_Wh",
+            "mean_abs_shap": 0.0265
+          }
+        ]
+      }
+    },
+    "anomaly": {
+      "file_size": 1884940,
+      "metadata": {
+        "available": true,
+        "dataset_source": "nasa_pcoe",
+        "task_name": "NASA Hybrid Anomaly Detection",
+        "model_name": "IsolationForest + NASA Engineering Rules",
+        "model_version": "2.0.0",
+        "trained_at": "2026-12-07T11:51:32.043945+00:00",
+        "metrics": {
+          "test_statistical_anomaly_rate": 0.0498,
+          "test_score_p05": -0.0048,
+          "regime_thresholds": {
+            "global": -0.0,
+            "cold": -0.032665,
+            "hot": -0.028834,
+            "room": 0.04707
+          },
+          "test_rule_findings": {
+            "Data Quality Error": 0,
+            "Statistical Anomaly": 77,
+            "Confirmed Engineering Fault": 78
+          }
+        },
+        "conformal_alpha": null,
+        "conformal_half_width": null,
+        "train_groups": 23,
+        "test_groups": 7,
+        "test_battery_ids": [
+          "B0007",
+          "B0018",
+          "B0028",
+          "B0032",
+          "B0044",
+          "B0048",
+          "B0055"
+        ],
+        "censoring_evaluation": null,
+        "chronological_metrics": null,
+        "global_shap_importance": []
+      }
+    }
+  }
+}

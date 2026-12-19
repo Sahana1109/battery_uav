@@ -50,6 +50,14 @@ def build_bundle() -> Path:
             p = proc_dir / fname
             if p.exists():
                 zf.write(p, arcname=f"data/processed/{fname}")
+        # Include per-battery time-series shards for memory-efficient cloud loading.
+        ts_shard_dir = proc_dir / "nasa_ts_by_battery"
+        if ts_shard_dir.exists():
+            for shard in sorted(ts_shard_dir.glob("*.parquet")):
+                zf.write(
+                    shard,
+                    arcname=f"data/processed/nasa_ts_by_battery/{shard.name}",
+                )
         for mname in REQUIRED_MODELS:
             mp = models_dir / mname
             if mp.exists():

@@ -1,0 +1,16 @@
+# Runtime dependencies for the Physics & DAQ service (backend.physics_main:app).
+# Uses CPU-only PyTorch wheel to keep container disk/build size minimal on Linux.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+fastapi>=0.125.0,<0.168.0
+uvicorn>=0.46.0,<0.58.0
+pydantic>=2.13.0,<3.0.0
+numpy>=2.4.4,<2.5.0
+pandas>=3.0.3,<3.2.0
+scipy>=1.17.0,<1.18.0
+scikit-learn==1.9.1
+shap==0.51.0
+joblib>=1.5.3,<1.7.0
+pyarrow>=26.0.0,<27.0.0
+PyYAML>=6.0.0,<6.1.0
+torch>=2.15.0,<2.16.0

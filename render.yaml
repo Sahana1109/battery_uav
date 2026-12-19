@@ -1,0 +1,57 @@
+services:
+  - type: web
+    name: battery-uav-api-staging
+    runtime: python
+    plan: free
+    buildCommand: >-
+      pip install --no-cache-dir -r requirements-api.txt
+      && pip install --no-cache-dir -e . --no-deps
+      && curl -fSL "$RELEASE_ASSETS_URL" -o /tmp/nasa_release_assets.zip
+      && python -m zipfile -e /tmp/nasa_release_assets.zip .
+      && rm -f /tmp/nasa_release_assets.zip
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: DEPLOYMENT_MODE
+        value: cloud
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: PHYSICS_SERVICE_TIMEOUT_S
+        value: "60"
+      - key: PHYSICS_SERVICE_URL
+        sync: false
+      - key: CORS_ALLOW_ORIGINS
+        sync: false
+      - key: RELEASE_ASSETS_URL
+        sync: false
+
+  - type: web
+    name: battery-uav-physics-staging
+    runtime: python
+    plan: free
+    buildCommand: >-
+      pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.15.0,<2.16.0"
+      && pip install --no-cache-dir -r requirements-physics.txt
+      && pip install --no-cache-dir -e . --no-deps
+      && curl -fSL "$RELEASE_ASSETS_URL" -o /tmp/nasa_release_assets.zip
+      && python -m zipfile -e /tmp/nasa_release_assets.zip .
+      && rm -f /tmp/nasa_release_assets.zip
+    startCommand: uvicorn backend.physics_main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: DEPLOYMENT_MODE
+        value: cloud
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: CORS_ALLOW_ORIGINS
+        sync: false
+      - key: RELEASE_ASSETS_URL
+        sync: false

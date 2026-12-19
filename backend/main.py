@@ -1,8 +1,10 @@
+
 """FastAPI Application Entrypoint for NASA Battery Predictive Intelligence Platform."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import os
 import threading
 
 from fastapi import FastAPI
@@ -14,31 +16,48 @@ from backend.routes.api import daq_manager, router, service
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    cloud_mode = (
+        os.getenv("DEPLOYMENT_MODE", "local").strip().lower() == "cloud"
+    )
+
     init_db()
     db = SessionLocal()
     try:
-        service.seed_database(db)
+        service.seed_database(
+            db,
+            include_model_metadata=not cloud_mode,
+        )
     finally:
         db.close()
 
     stop_warmup = threading.Event()
+    warmup_thread = None
 
-    def _bg_warmup() -> None:
-        if stop_warmup.is_set():
-            return
-        try:
-            service.warm_up(SessionLocal, stop_event=stop_warmup)
-        except Exception:
-            pass
+    if not cloud_mode:
 
-    warmup_thread = threading.Thread(target=_bg_warmup, daemon=True, name="ivhm-warmup")
-    warmup_thread.start()
+        def _bg_warmup() -> None:
+            if stop_warmup.is_set():
+                return
+            try:
+                service.warm_up(SessionLocal, stop_event=stop_warmup)
+            except Exception:
+                pass
+
+        warmup_thread = threading.Thread(
+            target=_bg_warmup,
+            daemon=True,
+            name="ivhm-warmup",
+        )
+        warmup_thread.start()
+
     try:
         yield
     finally:
         stop_warmup.set()
         daq_manager.stop()
-        warmup_thread.join(timeout=0.5)
+
+        if warmup_thread is not None:
+            warmup_thread.join(timeout=0.5)
 
 
 app = FastAPI(
@@ -48,14 +67,24 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+def _cors_origins() -> list[str]:
+    origins = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
-    ],
+    ]
+    extra = os.getenv("CORS_ALLOW_ORIGINS", "")
+    for item in extra.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    return origins
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
