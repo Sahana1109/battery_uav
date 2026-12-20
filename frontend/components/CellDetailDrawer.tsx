@@ -220,6 +220,8 @@ export function CellDetailDrawer({
   history,
   pred,
   physics,
+  historyLoading = false,
+  physicsLoading = false,
   onClose,
 }: {
   cellId: string;
@@ -228,6 +230,8 @@ export function CellDetailDrawer({
   history: BatteryHistoryResponse | null;
   pred: PredictionResponse | null;
   physics: BatteryPhysicsResponse | null;
+  historyLoading?: boolean;
+  physicsLoading?: boolean;
   onClose: () => void;
 }) {
   const [shapMetric, setShapMetric] = useState<ShapMetricKey>("soh");
@@ -326,6 +330,11 @@ export function CellDetailDrawer({
               Selected Cell: {cellId} · {summary.severityLabel}
             </div>
             <p className="text-[13px] font-medium">{summary.headline}</p>
+            {historyLoading || physicsLoading ? (
+              <p className="mt-0.5 text-[12px] font-medium opacity-80">
+                Loading {historyLoading && physicsLoading ? "history & physics diagnostics" : historyLoading ? "cycle history" : "physics diagnostics"}…
+              </p>
+            ) : null}
           </div>
         </div>
 

@@ -12,6 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.db.database import SessionLocal, init_db
 from backend.routes.api import daq_manager, router, service
+from backend.services.physics_proxy import (
+    close_proxy_client,
+    get_physics_service_url,
+    init_proxy_client,
+)
 
 
 @asynccontextmanager
@@ -50,11 +55,15 @@ async def lifespan(_: FastAPI):
         )
         warmup_thread.start()
 
+    if get_physics_service_url():
+        await init_proxy_client()
+
     try:
         yield
     finally:
         stop_warmup.set()
         daq_manager.stop()
+        await close_proxy_client()
 
         if warmup_thread is not None:
             warmup_thread.join(timeout=0.5)

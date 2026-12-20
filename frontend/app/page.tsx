@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, WifiOff } from "lucide-react";
 import { cx } from "@/lib/ui";
 import {
@@ -9,8 +9,6 @@ import {
   getBatteryHistory,
   getBatteryOverview,
   getBatteryPhysics,
-  getDaqState,
-  getHealth,
   getModelPerformance,
   predictBattery,
   stopDaqStream,
@@ -34,7 +32,7 @@ import { Header } from "@/components/Header";
 import { InspectionReport } from "@/components/InspectionReport";
 import { type FaultLogEntry, PackMatrixView } from "@/components/PackMatrixView";
 
-const RETRY_MS = 3000;
+type EndpointKey = "batteries" | "overview" | "pred";
 
 const MemoControlBar = memo(ControlBar);
 const MemoBatteryOverview = memo(BatteryOverview);
@@ -53,7 +51,11 @@ export default function Page() {
   const [cycleIdx, setCycleIdx] = useState<number | undefined>(undefined);
   const [playing, setPlaying] = useState(false);
   const [playStep, setPlayStep] = useState(1);
-  const [cycleLoading, setCycleLoading] = useState(false);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [predLoading, setPredLoading] = useState(false);
+  const cycleLoading = overviewLoading || predLoading;
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [physicsLoading, setPhysicsLoading] = useState(false);
   const horizonCycles = 10;
 
   const [overview, setOverview] = useState<BatteryOverviewResponse | null>(null);
@@ -65,19 +67,37 @@ export default function Page() {
   const [daq, setDaq] = useState<DaqStatusResponse | null>(null);
   const [faultLog, setFaultLog] = useState<FaultLogEntry[]>([]);
 
-  const [error, setError] = useState<string | null>(null);
-  const [retryTick, setRetryTick] = useState(0);
+  const [endpointErrors, setEndpointErrors] = useState<Partial<Record<EndpointKey, string>>>({});
+  const [retries, setRetries] = useState<Record<EndpointKey, number>>({
+    batteries: 0,
+    overview: 0,
+    pred: 0,
+  });
   const [online, setOnline] = useState(true);
   const [reportTime, setReportTime] = useState<string | null>(null);
+  const perfInFlightRef = useRef<Promise<ModelPerformanceResponse | null> | null>(null);
 
+  const setEndpointError = useCallback((key: EndpointKey, msg: string | null) => {
+    setEndpointErrors((prev) => {
+      if (msg === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      if (prev[key] === msg) return prev;
+      return { ...prev, [key]: msg };
+    });
+  }, []);
+
+  // 1. Initial essential request: monitored battery list (also checks backend reachability)
   useEffect(() => {
     const ctrl = new AbortController();
-    Promise.all([getHealth(ctrl.signal), getBatteries(ctrl.signal), getDaqState(ctrl.signal).catch(() => null)])
-      .then(([, list, dq]) => {
+    getBatteries(ctrl.signal)
+      .then((list) => {
         setBatteries(list);
-        if (dq) setDaq(dq);
         setOnline(true);
-        setError(null);
+        setEndpointError("batteries", null);
         if (list.length > 0 && !list.some((b) => b.battery_id === selectedId)) {
           setSelectedId(list[0].battery_id);
         }
@@ -85,10 +105,10 @@ export default function Page() {
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;
         setOnline(false);
-        setError(e instanceof Error ? e.message : String(e));
+        setEndpointError("batteries", e instanceof Error ? e.message : String(e));
       });
     return () => ctrl.abort();
-  }, [retryTick]);
+  }, [retries.batteries, setEndpointError]);
 
   // Subscribe to SSE real-time DAQ stream whenever an active DAQ session is running
   useEffect(() => {
@@ -108,57 +128,94 @@ export default function Page() {
     return () => es.close();
   }, [daq?.source_mode]);
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    getModelPerformance(ctrl.signal)
-      .then((p) => setPerf(p))
-      .catch(() => {
-        /* non-blocking for print report */
+  // Lazily load model performance only when print report or chatbot opens
+  const ensureModelPerformance = useCallback((): Promise<ModelPerformanceResponse | null> => {
+    if (perf) return Promise.resolve(perf);
+    if (perfInFlightRef.current) return perfInFlightRef.current;
+    const p = getModelPerformance()
+      .then((data) => {
+        setPerf(data);
+        return data;
+      })
+      .catch(() => null)
+      .finally(() => {
+        perfInFlightRef.current = null;
       });
-    return () => ctrl.abort();
-  }, [retryTick]);
+    perfInFlightRef.current = p;
+    return p;
+  }, [perf]);
 
+  // 2a. Primary overview request for the active cell/cycle (independently retried on failure)
   useEffect(() => {
     if (!selectedId) return;
     const ctrl = new AbortController();
-    setCycleLoading(true);
-    let pending = 4;
-    const done = () => {
-      pending -= 1;
-      if (pending <= 0 && !ctrl.signal.aborted) {
-        setCycleLoading(false);
-      }
-    };
+    setOverviewLoading(true);
 
     getBatteryOverview(selectedId, cycleIdx, ctrl.signal)
       .then((ov) => {
         setOverview(ov);
         setOnline(true);
-        setError(null);
+        setEndpointError("overview", null);
       })
       .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+        if (!ctrl.signal.aborted) {
+          setOnline(false);
+          setEndpointError("overview", e instanceof Error ? e.message : String(e));
+        }
       })
-      .finally(done);
+      .finally(() => {
+        if (!ctrl.signal.aborted) setOverviewLoading(false);
+      });
 
-    getBatteryHistory(selectedId, cycleIdx, ctrl.signal)
-      .then((hi) => {
-        setHistory(hi);
-      })
-      .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
-      })
-      .finally(done);
+    return () => ctrl.abort();
+  }, [selectedId, cycleIdx, retries.overview, setEndpointError]);
+
+  // 2b. Primary prediction request for the active cell/cycle (independently retried on failure)
+  useEffect(() => {
+    if (!selectedId) return;
+    const ctrl = new AbortController();
+
+    setPredLoading(true);
 
     predictBattery({ battery_id: selectedId, horizon_cycles: horizonCycles, cycle_idx: cycleIdx }, ctrl.signal)
       .then((pr) => {
         setPred(pr);
+        setOnline(true);
+        setEndpointError("pred", null);
       })
       .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+        if (!ctrl.signal.aborted) {
+          setEndpointError("pred", e instanceof Error ? e.message : String(e));
+        }
       })
-      .finally(done);
+      .finally(() => {
+        if (!ctrl.signal.aborted) setPredLoading(false);
+      });
 
+    return () => ctrl.abort();
+  }, [selectedId, cycleIdx, horizonCycles, retries.pred, setEndpointError]);
+
+  const liveActive = Boolean(daq?.health_state && daq.source_mode !== "disconnected");
+  const liveState = liveActive ? daq?.health_state ?? null : null;
+
+  // 3. Deferred detail-drawer requests: history & physics load only when the detail drawer is opened
+  useEffect(() => {
+    if (!detailOpen || liveState || !selectedId) return;
+    const ctrl = new AbortController();
+
+    setHistoryLoading(true);
+    getBatteryHistory(selectedId, cycleIdx, ctrl.signal)
+      .then((hi) => {
+        setHistory(hi);
+      })
+      .catch(() => {
+        /* non-blocking: skeleton stays visible */
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setHistoryLoading(false);
+      });
+
+    setPhysicsLoading(true);
     getBatteryPhysics(selectedId, cycleIdx, ctrl.signal)
       .then((ph) => {
         setPhysics(ph);
@@ -166,21 +223,33 @@ export default function Page() {
       .catch(() => {
         if (!ctrl.signal.aborted) setPhysics(null);
       })
-      .finally(done);
+      .finally(() => {
+        if (!ctrl.signal.aborted) setPhysicsLoading(false);
+      });
 
     return () => ctrl.abort();
-  }, [selectedId, cycleIdx, horizonCycles, retryTick]);
+  }, [detailOpen, liveState, selectedId, cycleIdx]);
 
-  useEffect(() => {
-    if (!error) return;
-    const t = setTimeout(() => setRetryTick((n) => n + 1), RETRY_MS);
-    return () => clearTimeout(t);
-  }, [error, retryTick]);
+  const errorKeys = Object.keys(endpointErrors) as EndpointKey[];
+  const hasError = errorKeys.length > 0;
+  const errorMessage = errorKeys.length > 0 ? endpointErrors[errorKeys[0]] ?? null : null;
+
+  const retryFailed = useCallback(() => {
+    setRetries((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(endpointErrors) as EndpointKey[]) {
+        next[k] += 1;
+      }
+      return next;
+    });
+  }, [endpointErrors]);
 
   const exportReport = useCallback(() => {
     setReportTime(new Date().toLocaleString());
-    setTimeout(() => window.print(), 80);
-  }, []);
+    void ensureModelPerformance().finally(() => {
+      setTimeout(() => window.print(), 80);
+    });
+  }, [ensureModelPerformance]);
 
   const currentBatteryMeta = batteries.find((b) => b.battery_id === selectedId);
   const maxCycle = overview?.direct_measurements.total_valid_cycles ?? currentBatteryMeta?.valid_cycles ?? 100;
@@ -216,8 +285,10 @@ export default function Page() {
     setCycleIdx(undefined);
   }, []);
 
-  const liveActive = Boolean(daq?.health_state && daq.source_mode !== "disconnected");
-  const liveState = liveActive ? daq?.health_state ?? null : null;
+  const handleCycleChange = useCallback((c: number | undefined) => {
+    setPlaying(false);
+    setCycleIdx(c);
+  }, []);
 
   const handleMatrixCellClick = useCallback(
     (cellId: string) => {
@@ -229,6 +300,22 @@ export default function Page() {
       setDetailOpen(true);
     },
     [liveState, handleSelectNasaCell],
+  );
+
+  const handleSelectWeakestCell = useCallback(
+    (cid: string) => {
+      if (liveState && cid.startsWith("C")) {
+        setSelectedLiveCellId(cid);
+        setDetailOpen(true);
+      } else if (pack?.pack_cell_mapping?.[cid]) {
+        handleSelectNasaCell(pack.pack_cell_mapping[cid]);
+        setDetailOpen(true);
+      } else if (batteries.some((b) => b.battery_id === cid)) {
+        handleSelectNasaCell(cid);
+        setDetailOpen(true);
+      }
+    },
+    [liveState, pack, batteries, handleSelectNasaCell],
   );
 
   const handleStopDaq = useCallback(async () => {
@@ -247,6 +334,14 @@ export default function Page() {
   const handleClearFaultLog = useCallback(() => {
     setFaultLog([]);
   }, []);
+
+  const handleCloseDetail = useCallback(() => {
+    setDetailOpen(false);
+  }, []);
+
+  const handleChatbotOpen = useCallback(() => {
+    void ensureModelPerformance();
+  }, [ensureModelPerformance]);
 
   useEffect(() => {
     if (!detailOpen) return;
@@ -279,19 +374,20 @@ export default function Page() {
       >
         <Header maintStatus={pred?.maintenance.status ?? null} online={online} />
 
-        {error ? (
+        {hasError ? (
           <div role="alert" className="card flex flex-wrap items-center gap-3 border-coral-line bg-coral-bg px-4 py-3 text-sm text-coral-fg">
             <WifiOff size={16} aria-hidden />
             <span className="flex-1">
-              Backend unreachable at <code className="font-mono text-[13px]">{API_BASE}</code>. Start it with{" "}
-              <code className="font-mono text-[13px]">uvicorn backend.main:app --port 8000</code> from the repo root. Retrying every {RETRY_MS / 1000} s.
+              Backend request failed at <code className="font-mono text-[13px]">{API_BASE}</code>
+              {errorMessage ? ` (${errorMessage})` : ""}. Automatic retries use bounded exponential backoff. Start locally with{" "}
+              <code className="font-mono text-[13px]">uvicorn backend.main:app --port 8000</code> if needed.
             </span>
             <button
               type="button"
-              onClick={() => setRetryTick((n) => n + 1)}
+              onClick={retryFailed}
               className="flex items-center gap-1.5 rounded-[6px] border border-coral-line bg-surface px-3 py-1.5 text-[13px] font-medium text-coral-fg"
             >
-              <RefreshCw size={14} aria-hidden /> Retry now
+              <RefreshCw size={14} aria-hidden /> Retry failed
             </button>
           </div>
         ) : null}
@@ -304,10 +400,7 @@ export default function Page() {
             onSelectId={handleSelectNasaCell}
             cycleIdx={cycleIdx ?? null}
             maxCycle={maxCycle}
-            onCycleIdx={(c) => {
-              setPlaying(false);
-              setCycleIdx(c);
-            }}
+            onCycleIdx={handleCycleChange}
             playing={playing}
             onTogglePlay={togglePlay}
             playStep={playStep}
@@ -320,18 +413,7 @@ export default function Page() {
             physics={activePhysics}
             pack={pack}
             daq={daq}
-            onSelectWeakestCell={(cid) => {
-              if (liveState && cid.startsWith("C")) {
-                setSelectedLiveCellId(cid);
-                setDetailOpen(true);
-              } else if (pack?.pack_cell_mapping?.[cid]) {
-                handleSelectNasaCell(pack.pack_cell_mapping[cid]);
-                setDetailOpen(true);
-              } else if (batteries.some((b) => b.battery_id === cid)) {
-                handleSelectNasaCell(cid);
-                setDetailOpen(true);
-              }
-            }}
+            onSelectWeakestCell={handleSelectWeakestCell}
           />
         </section>
 
@@ -355,12 +437,10 @@ export default function Page() {
             onSelectId={handleSelectNasaCell}
             cycleIdx={cycleIdx}
             maxCycle={maxCycle}
-            onCycleIdx={(c) => {
-              setPlaying(false);
-              setCycleIdx(c);
-            }}
+            onCycleIdx={handleCycleChange}
             onPackEvaluated={setPack}
             onFaultEntries={handleFaultEntries}
+            paused={detailOpen}
           />
         </section>
       </main>
@@ -370,7 +450,7 @@ export default function Page() {
           role="dialog"
           aria-modal="true"
           aria-label={`Cell details and diagnostics for ${activeMatrixCellId}`}
-          onClick={() => setDetailOpen(false)}
+          onClick={handleCloseDetail}
           className="fixed inset-0 z-40 overflow-y-auto bg-ink/25 p-3 backdrop-blur-[2px] sm:p-6 print:hidden"
         >
           <div
@@ -384,7 +464,9 @@ export default function Page() {
               history={activeHistory}
               pred={activePred}
               physics={activePhysics}
-              onClose={() => setDetailOpen(false)}
+              historyLoading={historyLoading}
+              physicsLoading={physicsLoading}
+              onClose={handleCloseDetail}
             />
           </div>
         </div>
@@ -400,6 +482,7 @@ export default function Page() {
         daq={daq}
         faultLog={faultLog}
         onClearFaultLog={handleClearFaultLog}
+        onOpen={handleChatbotOpen}
       />
       <MemoInspectionReport overview={activeOverview} pred={activePred} perf={perf} generatedAt={reportTime} />
     </>

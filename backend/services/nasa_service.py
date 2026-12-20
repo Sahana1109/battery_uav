@@ -26,7 +26,7 @@ from backend.services.physics_service import (
 )
 from src.models.model_registry import ModelRegistry
 from src.utils.config import load_config, resolve_path
-from src.utils.memory import release_unused_memory
+from src.utils.memory import get_process_rss_mb, maybe_release_unused_memory, release_unused_memory
 
 
 _TS_OVERVIEW_COLS = (
@@ -47,6 +47,7 @@ _TS_HISTORY_COLS = (
     "soc_cycle_pct",
 )
 _TS_PHYSICS_COLS = TS_PHYSICS_COLS
+_TS_CORE_COLS = tuple(dict.fromkeys([*_TS_OVERVIEW_COLS, *_TS_HISTORY_COLS, *_TS_PHYSICS_COLS]))
 _TS_PREDICT_DISPLAY_COLS = (
     "Time",
     "Voltage_measured",
@@ -76,8 +77,15 @@ class NasaBatteryService:
     def __init__(self) -> None:
         self.config = load_config()
         self._cloud_mode = os.getenv("DEPLOYMENT_MODE", "local").strip().lower() == "cloud"
-        self._response_cache_maxsize = 8 if self._cloud_mode else 256
+        # Lightweight JSON response caches hold all 34 NASA batteries safely (<10 MB total).
+        self._response_cache_maxsize = 64 if self._cloud_mode else 256
+        # Raw waveform DataFrame cache remains tightly bounded in cloud mode.
         self._ts_cycle_cache_maxsize = 8 if self._cloud_mode else 256
+        self._memory_trim_threshold_mb = float(os.getenv("MEMORY_TRIM_THRESHOLD_MB", "420"))
+        # Retaining capacity + current + both TreeExplainers in cloud mode raised peak RSS
+        # from 402.9 MB to 458.3 MB (too tight for Render Free 512 MB Linux containers).
+        # Default to evicting those two heavy ensembles in cloud mode; opt in via env var on larger plans.
+        self._keep_heavy_models_cloud = os.getenv("KEEP_HEAVY_MODELS_IN_CLOUD", "0").strip() == "1"
         self.proc_dir = resolve_path(self.config["paths"]["processed_dir"])
         self.reports_dir = resolve_path(self.config["paths"]["reports_dir"])
         self.registry = ModelRegistry()
@@ -189,22 +197,30 @@ class NasaBatteryService:
         req_cols = list(dict.fromkeys(columns))
         key = (bid, cyc_i)
 
+        existing_cols: list[str] = []
         with self._cache_lock:
             cached = self._ts_by_id_cyc.get(key)
-            if cached is not None and all(c in cached.columns for c in req_cols):
-                self._ts_by_id_cyc.move_to_end(key)
-                return cached
+            if cached is not None:
+                if all(c in cached.columns for c in req_cols):
+                    self._ts_by_id_cyc.move_to_end(key)
+                    return cached
+                existing_cols = list(cached.columns)
 
-        df = read_ts_cycle_slice(self.proc_dir, bid, cyc_i, req_cols)
+        # Fetch the union of core runtime columns, previously cached columns, and requested columns
+        # so overview/history/physics/pack share a single Parquet read per (battery_id, cycle_idx).
+        union_cols = list(dict.fromkeys([*_TS_CORE_COLS, *existing_cols, *req_cols]))
+        df = read_ts_cycle_slice(self.proc_dir, bid, cyc_i, union_cols)
         if df.empty and not self._ts_shard_path(bid).exists():
             return pd.DataFrame()
 
+        evicted = False
         with self._cache_lock:
             self._ts_by_id_cyc[key] = df
             self._ts_by_id_cyc.move_to_end(key)
             while len(self._ts_by_id_cyc) > self._ts_cycle_cache_maxsize:
                 self._ts_by_id_cyc.popitem(last=False)
-        if self._cloud_mode:
+                evicted = True
+        if self._cloud_mode and evicted:
             import pyarrow as pa
 
             pa.default_memory_pool().release_unused()
@@ -532,6 +548,10 @@ class NasaBatteryService:
             row = cycs.iloc[-1].to_dict()
 
         is_crashed = bool(row.get("is_crashed_cohort", False))
+        rss_now = get_process_rss_mb() if (self._cloud_mode and self._keep_heavy_models_cloud) else None
+        keep_heavy_models = (not self._cloud_mode) or (
+            self._keep_heavy_models_cloud and (rss_now is None or rss_now < self._memory_trim_threshold_mb)
+        )
         # 1. Cycle-level Health & Capacity Predictions
         cyc_feats = dict(row)
         cyc_feats["horizon_cycles"] = int(horizon_cycles)
@@ -558,12 +578,12 @@ class NasaBatteryService:
 
             cap_art = self.registry.load("capacity")
             cap_res, cap_shap = predict_interval_with_shap(
-                cap_art, cyc_feats, top_k=6, cache_explainer=not self._cloud_mode
+                cap_art, cyc_feats, top_k=6, cache_explainer=keep_heavy_models
             )
-            if self._cloud_mode:
+            if not keep_heavy_models:
                 del cap_art
                 self.registry.evict("capacity")
-                release_unused_memory()
+                maybe_release_unused_memory(self._memory_trim_threshold_mb)
             cap_pred = {
                 "available": True,
                 "current_capacity_Ah": _clean_float(row["capacity_Ah"], 4),
@@ -634,7 +654,7 @@ class NasaBatteryService:
 
             v_res, v_shap = predict_interval_with_shap(v_art, ts_row, top_k=5)
             i_res, i_shap = predict_interval_with_shap(
-                i_art, ts_row, top_k=5, cache_explainer=not self._cloud_mode
+                i_art, ts_row, top_k=5, cache_explainer=keep_heavy_models
             )
             p_res, p_shap = predict_interval_with_shap(p_art, ts_row, top_k=5)
             e_res, e_shap = predict_interval_with_shap(e_art, ts_row, top_k=5)
@@ -704,7 +724,7 @@ class NasaBatteryService:
             pp = np.maximum(p_art["pipeline"].predict(X_sub), 0.0)
             pe = np.maximum(e_art["pipeline"].predict(X_sub), 0.0)
             pt = t_art["pipeline"].predict(X_sub)
-            if self._cloud_mode:
+            if not keep_heavy_models:
                 del i_art
                 self.registry.evict("current")
 
@@ -882,7 +902,7 @@ class NasaBatteryService:
             "intelligence_brief": brief,
         }
         if self._cloud_mode:
-            release_unused_memory()
+            maybe_release_unused_memory(self._memory_trim_threshold_mb)
         return self._lru_set(self._predict_cache, cache_key, res)
 
     def get_model_performance(self) -> dict[str, Any]:
@@ -917,7 +937,7 @@ class NasaBatteryService:
             n_particles=n_particles,
         )
         if self._cloud_mode:
-            release_unused_memory()
+            maybe_release_unused_memory(self._memory_trim_threshold_mb)
         return self._lru_set(self._physics_cache, cache_key, out)
 
     def evaluate_pack_diagnostics(

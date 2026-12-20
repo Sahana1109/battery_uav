@@ -88,10 +88,6 @@ class PackDigitalTwin:
         if hi_history is not None and not hi_history.empty:
             from src.models.soh_hybrid_nn import HYBRID_HI_FEATURES, predict_hybrid_soh_sequence
 
-            hybrid_soh_pred = round(
-                predict_hybrid_soh_sequence(hi_history[HYBRID_HI_FEATURES], checkpoint_path=self._soh_nn_path),
-                2,
-            )
             if compute_nn_shap:
                 from src.evaluation.explainability import explain_hybrid_soh_nn
 
@@ -99,6 +95,16 @@ class PackDigitalTwin:
                     hi_history[HYBRID_HI_FEATURES],
                     checkpoint_path=self._soh_nn_path,
                     top_k=8,
+                )
+                # Reuse the exact forward-pass prediction computed inside explain_hybrid_soh_nn
+                hybrid_soh_pred = round(
+                    float(np.clip(float(hybrid_soh_shap["prediction_value"]), 0.0, 105.0)),
+                    2,
+                )
+            else:
+                hybrid_soh_pred = round(
+                    predict_hybrid_soh_sequence(hi_history[HYBRID_HI_FEATURES], checkpoint_path=self._soh_nn_path),
+                    2,
                 )
 
         # Sequential Particle Filter RUL update across cell's observed cycles

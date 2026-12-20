@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
@@ -277,27 +277,70 @@ function renderTopCellOverlay(props: {
   );
 }
 
+const VoltageBarChart = memo(function VoltageBarChart({
+  barData,
+  cellMapping,
+}: {
+  barData: BarCellDatum[];
+  cellMapping: Record<string, string>;
+}) {
+  const renderOverlay = useCallback(
+    (p: { x?: number | string; y?: number | string; width?: number | string; index?: number }) =>
+      renderTopCellOverlay({ ...p, data: barData }),
+    [barData],
+  );
+
+  return (
+    <ResponsiveContainer width="100%" height={360}>
+      <BarChart data={barData} margin={{ top: 12, right: 92, left: 6, bottom: 8 }}>
+        <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" vertical={false} />
+        <XAxis dataKey="cell_id" height={34} tick={{ fontSize: 15, fontWeight: 800, fill: "#111827" }} />
+        <YAxis domain={[1.5, 5.25]} ticks={[1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]} width={56} tick={{ fontSize: 13, fontWeight: 700, fill: "#374151" }} unit=" V" />
+        <Tooltip content={<VoltageTooltip mapping={cellMapping} />} />
+        <ReferenceLine y={4.22} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "COV 4.22V", position: "right", dy: -6, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
+        <ReferenceLine y={4.18} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "4.18V", position: "right", dy: 8, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
+        <ReferenceLine y={3.1} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "3.10V", position: "right", dy: -4, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
+        <ReferenceLine y={2.85} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "CUV 2.85V", position: "right", dy: 7, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
+        <Bar dataKey="voltage_v" radius={[6, 6, 0, 0]} maxBarSize={74} isAnimationActive={false}>
+          {barData.map((c) => (
+            <Cell key={c.cell_id} fill={barHexColor(c.fault_tone)} />
+          ))}
+          <LabelList dataKey="voltage_v" content={renderOverlay} />
+        </Bar>
+      </BarChart>
+    </ResponsiveContainer>
+  );
+});
+
 export function PackMatrixView({
   batteries,
   selectedId,
-  onSelectId,
-  cycleIdx,
   maxCycle = 100,
-  onCycleIdx,
   onPackEvaluated,
   onFaultEntries,
+  paused = false,
 }: {
   batteries: BatteryListItem[];
   selectedId: string;
-  onSelectId: (id: string) => void;
+  onSelectId?: (id: string) => void;
   cycleIdx?: number;
   maxCycle?: number;
   onCycleIdx?: (c: number) => void;
   onPackEvaluated?: (pack: PackEvaluateResponse | null) => void;
   onFaultEntries?: (entries: FaultLogEntry[]) => void;
+  paused?: boolean;
 }) {
-  const safeMaxCycle = Math.max(1, maxCycle);
-  const activeCycle = Math.min(safeMaxCycle, Math.max(1, cycleIdx ?? safeMaxCycle));
+  // Decouple simulation anchor/cycle from ordinary matrix cell selection so clicking a cell never triggers POST /api/pack/evaluate.
+  const [packBatteryId, setPackBatteryId] = useState<string>(selectedId || "B0007");
+  const [packCycleIdx, setPackCycleIdx] = useState<number | undefined>(undefined);
+  const [simulationRequested, setSimulationRequested] = useState<boolean>(false);
+
+  const packMeta = useMemo(
+    () => batteries.find((b) => b.battery_id === packBatteryId),
+    [batteries, packBatteryId],
+  );
+  const safeMaxCycle = Math.max(1, packMeta?.valid_cycles ?? maxCycle);
+  const activeCycle = Math.min(safeMaxCycle, Math.max(1, packCycleIdx ?? safeMaxCycle));
   const [faultType, setFaultType] = useState<string>("nominal");
   const [targetCell, setTargetCell] = useState<string>("C4");
   const [daqMode, setDaqMode] = useState<"replay" | "live">("replay");
@@ -316,11 +359,12 @@ export function PackMatrixView({
   }, [daqMode]);
 
   useEffect(() => {
+    if (!simulationRequested) return;
     const ctrl = new AbortController();
     const faultChanged =
       prevFaultRef.current.faultType !== faultType || prevFaultRef.current.targetCell !== targetCell;
     prevFaultRef.current = { faultType, targetCell };
-    const delayMs = faultChanged ? 0 : 180;
+    const delayMs = faultChanged ? 0 : 120;
     const timer = setTimeout(() => {
       setLoading(true);
       setError(null);
@@ -329,8 +373,8 @@ export function PackMatrixView({
           fault_type: faultType,
           target_cell: targetCell,
           n_particles: 600,
-          battery_id: selectedId,
-          cycle_idx: cycleIdx,
+          battery_id: packBatteryId,
+          cycle_idx: packCycleIdx,
         },
         ctrl.signal,
       )
@@ -363,7 +407,7 @@ export function PackMatrixView({
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [faultType, targetCell, selectedId, cycleIdx, onPackEvaluated, onFaultEntries]);
+  }, [simulationRequested, faultType, targetCell, packBatteryId, packCycleIdx, onPackEvaluated, onFaultEntries]);
 
   const frames: PackTelemetryFrame[] = pack?.pack_telemetry_frames ?? [];
   const maxFrameIdx = Math.max(0, frames.length - 1);
@@ -376,13 +420,14 @@ export function PackMatrixView({
   }, [daqMode, frames.length]);
 
   useEffect(() => {
-    if (daqMode !== "replay" || !playing || frames.length <= 1) return;
+    if (paused || daqMode !== "replay" || !playing || frames.length <= 1) return;
     const intervalMs = Math.max(120, Math.round(900 / speed));
     const t = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       setFrameIdx((idx) => (idx >= maxFrameIdx ? 0 : idx + 1));
     }, intervalMs);
     return () => clearInterval(t);
-  }, [daqMode, playing, speed, frames.length, maxFrameIdx]);
+  }, [paused, daqMode, playing, speed, frames.length, maxFrameIdx]);
 
   const currentFrame: PackTelemetryFrame | null =
     frames.length > 0 ? frames[Math.min(frameIdx, frames.length - 1)] : null;
@@ -400,9 +445,16 @@ export function PackMatrixView({
 
   const bannerCopy = useMemo(() => {
     if (overallStatus === "unknown") {
-      return error
-        ? { title: "TELEMETRY ERROR", sub: "Pack evaluation failed — no Go / No-Go decision is available." }
-        : { title: "EVALUATING / NO TELEMETRY", sub: "Waiting for pack telemetry — no Go / No-Go decision yet." };
+      if (error) {
+        return { title: "TELEMETRY ERROR", sub: "Pack evaluation failed — no Go / No-Go decision is available." };
+      }
+      if (!simulationRequested) {
+        return {
+          title: "SIMULATION READY · NOT RUN",
+          sub: "Select a fault scenario, adjust pack inputs, or click Run Simulation to evaluate the 4S pack.",
+        };
+      }
+      return { title: "EVALUATING / NO TELEMETRY", sub: "Waiting for pack telemetry — no Go / No-Go decision yet." };
     }
     if (overallStatus === "red") {
       const critAlert = pack?.pack_alerts.find((a) => a.severity === "critical");
@@ -433,7 +485,7 @@ export function PackMatrixView({
       title: "GO · PACK NOMINAL",
       sub: "All series cells within Vc, ΔV, Tc, ΔTpack, Tfet, Coulomb-drift, and RUL limits.",
     };
-  }, [overallStatus, error, pack, currentFrame]);
+  }, [overallStatus, error, simulationRequested, pack, currentFrame]);
 
   const cellMapping = pack?.pack_cell_mapping ?? {};
 
@@ -562,7 +614,10 @@ export function PackMatrixView({
               <div className="inline-flex rounded-[7px] border border-line bg-canvas p-0.5">
                 <button
                   type="button"
-                  onClick={() => setDaqMode("replay")}
+                  onClick={() => {
+                    setSimulationRequested(true);
+                    setDaqMode("replay");
+                  }}
                   className={cx(
                     "flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium",
                     daqMode === "replay" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
@@ -572,7 +627,10 @@ export function PackMatrixView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDaqMode("live")}
+                  onClick={() => {
+                    setSimulationRequested(true);
+                    setDaqMode("live");
+                  }}
                   className={cx(
                     "flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium",
                     daqMode === "live" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
@@ -586,11 +644,26 @@ export function PackMatrixView({
                 <>
                   <button
                     type="button"
-                    onClick={() => setPlaying((p) => !p)}
+                    onClick={() => {
+                      if (!simulationRequested) {
+                        setSimulationRequested(true);
+                        setPlaying(true);
+                      } else {
+                        setPlaying((p) => !p);
+                      }
+                    }}
                     className="flex items-center gap-1.5 rounded-[6px] border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-canvas"
                   >
-                    {playing ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
-                    {playing ? "Pause" : "Play"}
+                    {!simulationRequested ? (
+                      <>
+                        <Play size={13} aria-hidden /> Run Simulation
+                      </>
+                    ) : (
+                      <>
+                        {playing ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
+                        {playing ? "Pause" : "Play"}
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -627,8 +700,12 @@ export function PackMatrixView({
               <label className="flex items-center gap-1.5 text-ink-mute">
                 C4 Anchor
                 <select
-                  value={selectedId}
-                  onChange={(e) => onSelectId(e.target.value)}
+                  value={packBatteryId}
+                  onChange={(e) => {
+                    setPackBatteryId(e.target.value);
+                    setPackCycleIdx(undefined);
+                    setSimulationRequested(true);
+                  }}
                   className="rounded-[6px] border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink"
                 >
                   {batteries.map((b) => (
@@ -639,42 +716,49 @@ export function PackMatrixView({
                 </select>
               </label>
 
-              {onCycleIdx ? (
-                <div className="flex items-center gap-1.5 text-ink-mute">
-                  <label className="flex items-center gap-1.5">
-                    Cycle
-                    <input
-                      type="range"
-                      min={1}
-                      max={safeMaxCycle}
-                      step={1}
-                      value={activeCycle}
-                      onChange={(e) => onCycleIdx(Number(e.target.value))}
-                      aria-label="Aging cycle index"
-                      className="w-20 accent-ink"
-                    />
-                    <span className="num font-semibold text-ink">
-                      #{activeCycle}/{safeMaxCycle}
-                    </span>
-                  </label>
-                  {activeCycle > 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => onCycleIdx(1)}
-                      title="Jump to healthy Cycle 1 baseline"
-                      className="rounded-[5px] border border-line bg-canvas px-1.5 py-0.5 text-[11px] font-semibold text-ink hover:bg-surface"
-                    >
-                      Cyc 1
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+              <div className="flex items-center gap-1.5 text-ink-mute">
+                <label className="flex items-center gap-1.5">
+                  Cycle
+                  <input
+                    type="range"
+                    min={1}
+                    max={safeMaxCycle}
+                    step={1}
+                    value={activeCycle}
+                    onChange={(e) => {
+                      setPackCycleIdx(Number(e.target.value));
+                      setSimulationRequested(true);
+                    }}
+                    aria-label="Aging cycle index"
+                    className="w-20 accent-ink"
+                  />
+                  <span className="num font-semibold text-ink">
+                    #{activeCycle}/{safeMaxCycle}
+                  </span>
+                </label>
+                {activeCycle > 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPackCycleIdx(1);
+                      setSimulationRequested(true);
+                    }}
+                    title="Jump to healthy Cycle 1 baseline"
+                    className="rounded-[5px] border border-line bg-canvas px-1.5 py-0.5 text-[11px] font-semibold text-ink hover:bg-surface"
+                  >
+                    Cyc 1
+                  </button>
+                ) : null}
+              </div>
 
               <label className="flex items-center gap-1.5 text-ink-mute">
                 Fault Target
                 <select
                   value={targetCell}
-                  onChange={(e) => setTargetCell(e.target.value)}
+                  onChange={(e) => {
+                    setTargetCell(e.target.value);
+                    setSimulationRequested(true);
+                  }}
                   disabled={faultType === "nominal"}
                   className="rounded-[6px] border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink disabled:opacity-50"
                 >
@@ -716,7 +800,10 @@ export function PackMatrixView({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setFaultType(opt.id)}
+                  onClick={() => {
+                    setFaultType(opt.id);
+                    setSimulationRequested(true);
+                  }}
                   title={opt.desc}
                   className={cx(
                     "w-full rounded-[8px] border px-4 py-2.5 text-center text-[14px] font-bold transition-colors",
@@ -792,27 +879,7 @@ export function PackMatrixView({
 
             <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
               <div className="min-w-0 lg:col-span-9">
-                <ResponsiveContainer width="100%" height={360}>
-                  <BarChart data={barData} margin={{ top: 12, right: 92, left: 6, bottom: 8 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" vertical={false} />
-                    <XAxis dataKey="cell_id" height={34} tick={{ fontSize: 15, fontWeight: 800, fill: "#111827" }} />
-                    <YAxis domain={[1.5, 5.25]} ticks={[1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]} width={56} tick={{ fontSize: 13, fontWeight: 700, fill: "#374151" }} unit=" V" />
-                    <Tooltip content={<VoltageTooltip mapping={cellMapping} />} />
-                    <ReferenceLine y={4.22} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "COV 4.22V", position: "right", dy: -6, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
-                    <ReferenceLine y={4.18} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "4.18V", position: "right", dy: 8, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
-                    <ReferenceLine y={3.1} stroke="#c97a16" strokeDasharray="3 3" label={{ value: "3.10V", position: "right", dy: -4, fontSize: 12, fontWeight: 700, fill: "#c97a16" }} />
-                    <ReferenceLine y={2.85} stroke="#c84b31" strokeDasharray="4 4" label={{ value: "CUV 2.85V", position: "right", dy: 7, fontSize: 12, fontWeight: 700, fill: "#c84b31" }} />
-                    <Bar dataKey="voltage_v" radius={[6, 6, 0, 0]} maxBarSize={74} isAnimationActive={false}>
-                      {barData.map((c) => (
-                        <Cell key={c.cell_id} fill={barHexColor(c.fault_tone)} />
-                      ))}
-                      <LabelList
-                        dataKey="voltage_v"
-                        content={(p) => renderTopCellOverlay({ ...p, data: barData })}
-                      />
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+                <VoltageBarChart barData={barData} cellMapping={cellMapping} />
               </div>
 
               <div className="flex flex-col justify-between rounded-[8px] border border-line bg-canvas/60 p-3.5 lg:col-span-3">

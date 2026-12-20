@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any, AsyncIterator
@@ -9,6 +10,11 @@ from typing import Any, AsyncIterator
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 import httpx
+
+
+_proxy_client: httpx.AsyncClient | None = None
+_proxy_client_factory_id: int | None = None
+_proxy_lock = asyncio.Lock()
 
 
 def get_physics_service_url() -> str:
@@ -21,8 +27,46 @@ def _get_timeout() -> httpx.Timeout:
     return httpx.Timeout(read_s, connect=5.0, write=10.0, pool=5.0)
 
 
+def _get_limits() -> httpx.Limits:
+    return httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0)
+
+
 def _create_async_client(**kwargs: Any) -> httpx.AsyncClient:
     return httpx.AsyncClient(**kwargs)
+
+
+async def init_proxy_client() -> httpx.AsyncClient:
+    """Initialize (or replace if factory changed) the reusable pooled httpx.AsyncClient."""
+    global _proxy_client, _proxy_client_factory_id
+    async with _proxy_lock:
+        factory_id = id(_create_async_client)
+        if _proxy_client is not None and not _proxy_client.is_closed and _proxy_client_factory_id == factory_id:
+            return _proxy_client
+        if _proxy_client is not None and not _proxy_client.is_closed:
+            await _proxy_client.aclose()
+        _proxy_client = _create_async_client(timeout=_get_timeout(), limits=_get_limits())
+        _proxy_client_factory_id = factory_id
+        return _proxy_client
+
+
+async def get_proxy_client() -> httpx.AsyncClient:
+    """Return the lifecycle-managed reusable client, initializing lazily if needed."""
+    factory_id = id(_create_async_client)
+    client = _proxy_client
+    if client is not None and not client.is_closed and _proxy_client_factory_id == factory_id:
+        return client
+    return await init_proxy_client()
+
+
+async def close_proxy_client() -> None:
+    """Cleanly close the shared httpx.AsyncClient on application shutdown."""
+    global _proxy_client, _proxy_client_factory_id
+    async with _proxy_lock:
+        client = _proxy_client
+        _proxy_client = None
+        _proxy_client_factory_id = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 async def proxy_json_or_bytes(
@@ -32,7 +76,7 @@ async def proxy_json_or_bytes(
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
 ) -> Response:
-    """Forward an API request to PHYSICS_SERVICE_URL and preserve status, headers, and body."""
+    """Forward an API request to PHYSICS_SERVICE_URL using the pooled client."""
     base_url = get_physics_service_url()
     if not base_url:
         raise RuntimeError("PHYSICS_SERVICE_URL is not configured.")
@@ -40,8 +84,14 @@ async def proxy_json_or_bytes(
     url = f"{base_url}{path}"
 
     try:
-        async with _create_async_client(timeout=_get_timeout()) as client:
-            upstream = await client.request(method, url, params=clean_params, json=json_body)
+        client = await get_proxy_client()
+        upstream = await client.request(
+            method,
+            url,
+            params=clean_params,
+            json=json_body,
+            timeout=_get_timeout(),
+        )
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=504,

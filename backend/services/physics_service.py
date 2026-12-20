@@ -11,7 +11,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from src.utils.config import load_config, resolve_path
-from src.utils.memory import release_unused_memory
+from src.utils.memory import maybe_release_unused_memory, release_unused_memory
 
 
 TS_PHYSICS_COLS = (
@@ -121,7 +121,10 @@ class PhysicsBatteryService:
     def __init__(self) -> None:
         self.config = load_config()
         self._cloud_mode = os.getenv("DEPLOYMENT_MODE", "local").strip().lower() == "cloud"
-        self._cache_maxsize = 8 if self._cloud_mode else 256
+        # Lightweight physics JSON payloads (~5 KB each) safely fit all 34 batteries in memory.
+        self._cache_maxsize = 64 if self._cloud_mode else 256
+        # Raw waveform DataFrame cache stays tightly bounded in cloud mode.
+        self._ts_cache_maxsize = 8 if self._cloud_mode else 256
         self.proc_dir = resolve_path(self.config["paths"]["processed_dir"])
         self._lock = threading.RLock()
         self._indexed = False
@@ -187,12 +190,14 @@ class PhysicsBatteryService:
                 self._ts_by_id_cyc.move_to_end(key)
                 return cached
         df = read_ts_cycle_slice(self.proc_dir, bid, cyc_i, TS_PHYSICS_COLS)
+        evicted = False
         with self._lock:
             self._ts_by_id_cyc[key] = df
             self._ts_by_id_cyc.move_to_end(key)
-            while len(self._ts_by_id_cyc) > self._cache_maxsize:
+            while len(self._ts_by_id_cyc) > self._ts_cache_maxsize:
                 self._ts_by_id_cyc.popitem(last=False)
-        if self._cloud_mode:
+                evicted = True
+        if self._cloud_mode and evicted:
             import pyarrow as pa
 
             pa.default_memory_pool().release_unused()
@@ -229,7 +234,7 @@ class PhysicsBatteryService:
             n_particles=n_particles,
         )
         if self._cloud_mode:
-            release_unused_memory()
+            maybe_release_unused_memory()
 
         with self._lock:
             self._physics_cache[cache_key] = out

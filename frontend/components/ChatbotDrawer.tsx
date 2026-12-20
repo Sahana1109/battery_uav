@@ -38,6 +38,7 @@ export function ChatbotDrawer({
   daq = null,
   faultLog = [],
   onClearFaultLog,
+  onOpen,
 }: {
   overview: BatteryOverviewResponse | null;
   pred: PredictionResponse | null;
@@ -48,6 +49,7 @@ export function ChatbotDrawer({
   daq?: DaqStatusResponse | null;
   faultLog?: FaultLogEntry[];
   onClearFaultLog?: () => void;
+  onOpen?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
@@ -230,7 +232,13 @@ export function ChatbotDrawer({
 
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setOpen((v) => {
+            const next = !v;
+            if (next) onOpen?.();
+            return next;
+          });
+        }}
         aria-expanded={open}
         className="flex items-center gap-2.5 rounded-full bg-ink px-5 py-3 text-[14px] font-bold text-white shadow-xl transition hover:opacity-95"
       >

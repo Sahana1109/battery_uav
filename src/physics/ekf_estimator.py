@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -43,6 +44,22 @@ class TwoRCECM:
         self.soc_grid = np.asarray(params["soc_grid"], dtype=float)
         self.temp_bins = sorted(float(k) for k in params["temperature_tables"].keys())
         self.tables = {float(k): v for k, v in params["temperature_tables"].items()}
+        self._bin_params: dict[float, dict[str, Any]] = {
+            tb_k: {
+                "R0_ohm": float(tb["R0_ohm"]),
+                "R1_ohm": float(tb["R1_ohm"]),
+                "C1_F": float(tb["C1_F"]),
+                "tau1_s": float(tb["tau1_s"]),
+                "R2_ohm": float(tb["R2_ohm"]),
+                "C2_F": float(tb["C2_F"]),
+                "tau2_s": float(tb["tau2_s"]),
+                "ocv_table": np.asarray(tb["ocv_voltage_V"], dtype=float),
+            }
+            for tb_k, tb in self.tables.items()
+        }
+        self._interp_lock = threading.Lock()
+        self._interp_cache: dict[float, dict[str, Any]] = {}
+        self._interp_cache_max = 512
         self.nominal_capacity_ah = float(params.get("nominal_capacity_Ah", 2.0))
 
     @classmethod
@@ -56,60 +73,32 @@ class TwoRCECM:
         """Linearly interpolate (R0, R1, C1, tau1, R2, C2, tau2, OCV) across calibrated temperature bins."""
         t = float(np.clip(temp_c, self.temp_bins[0], self.temp_bins[-1]))
         if t <= self.temp_bins[0]:
-            tb = self.tables[self.temp_bins[0]]
-            return {
-                "R0_ohm": float(tb["R0_ohm"]),
-                "R1_ohm": float(tb["R1_ohm"]),
-                "C1_F": float(tb["C1_F"]),
-                "tau1_s": float(tb["tau1_s"]),
-                "R2_ohm": float(tb["R2_ohm"]),
-                "C2_F": float(tb["C2_F"]),
-                "tau2_s": float(tb["tau2_s"]),
-                "ocv_table": np.asarray(tb["ocv_voltage_V"], dtype=float),
-            }
+            return self._bin_params[self.temp_bins[0]]
         if t >= self.temp_bins[-1]:
-            tb = self.tables[self.temp_bins[-1]]
-            return {
-                "R0_ohm": float(tb["R0_ohm"]),
-                "R1_ohm": float(tb["R1_ohm"]),
-                "C1_F": float(tb["C1_F"]),
-                "tau1_s": float(tb["tau1_s"]),
-                "R2_ohm": float(tb["R2_ohm"]),
-                "C2_F": float(tb["C2_F"]),
-                "tau2_s": float(tb["tau2_s"]),
-                "ocv_table": np.asarray(tb["ocv_voltage_V"], dtype=float),
-            }
+            return self._bin_params[self.temp_bins[-1]]
+
+        cached = self._interp_cache.get(t)
+        if cached is not None:
+            return cached
 
         lo = max(b for b in self.temp_bins if b <= t)
         hi = min(b for b in self.temp_bins if b >= t)
         if lo == hi:
-            tb = self.tables[lo]
-            return {
-                "R0_ohm": float(tb["R0_ohm"]),
-                "R1_ohm": float(tb["R1_ohm"]),
-                "C1_F": float(tb["C1_F"]),
-                "tau1_s": float(tb["tau1_s"]),
-                "R2_ohm": float(tb["R2_ohm"]),
-                "C2_F": float(tb["C2_F"]),
-                "tau2_s": float(tb["tau2_s"]),
-                "ocv_table": np.asarray(tb["ocv_voltage_V"], dtype=float),
-            }
+            return self._bin_params[lo]
 
         w = (t - lo) / (hi - lo)
-        t_lo = self.tables[lo]
-        t_hi = self.tables[hi]
+        t_lo = self._bin_params[lo]
+        t_hi = self._bin_params[hi]
 
         def lerp(key: str) -> float:
-            return (1.0 - w) * float(t_lo[key]) + w * float(t_hi[key])
+            return (1.0 - w) * t_lo[key] + w * t_hi[key]
 
         r1 = lerp("R1_ohm")
         tau1 = lerp("tau1_s")
         r2 = lerp("R2_ohm")
         tau2 = lerp("tau2_s")
-        ocv_tbl = (1.0 - w) * np.asarray(t_lo["ocv_voltage_V"], dtype=float) + w * np.asarray(
-            t_hi["ocv_voltage_V"], dtype=float
-        )
-        return {
+        ocv_tbl = (1.0 - w) * t_lo["ocv_table"] + w * t_hi["ocv_table"]
+        res = {
             "R0_ohm": lerp("R0_ohm"),
             "R1_ohm": r1,
             "C1_F": tau1 / max(r1, 1e-6),
@@ -119,13 +108,18 @@ class TwoRCECM:
             "tau2_s": tau2,
             "ocv_table": ocv_tbl,
         }
+        with self._interp_lock:
+            if len(self._interp_cache) >= self._interp_cache_max:
+                self._interp_cache.pop(next(iter(self._interp_cache)), None)
+            self._interp_cache[t] = res
+        return res
 
-    def ocv(self, soc: float, temp_c: float) -> float:
-        p = self.interpolate_params(temp_c)
+    def ocv(self, soc: float, temp_c: float, _params: dict[str, Any] | None = None) -> float:
+        p = _params if _params is not None else self.interpolate_params(temp_c)
         return float(np.interp(np.clip(soc, 0.0, 1.0), self.soc_grid, p["ocv_table"]))
 
-    def docv_dsoc(self, soc: float, temp_c: float) -> float:
-        p = self.interpolate_params(temp_c)
+    def docv_dsoc(self, soc: float, temp_c: float, _params: dict[str, Any] | None = None) -> float:
+        p = _params if _params is not None else self.interpolate_params(temp_c)
         s = float(np.clip(soc, 0.02, 0.98))
         dz = 0.015
         v_hi = float(np.interp(min(1.0, s + dz), self.soc_grid, p["ocv_table"]))
@@ -150,17 +144,18 @@ class TwoRCECM:
         r_scale: float = 1.0,
         soc_min: float = 0.05,
         soc_max: float = 0.98,
+        _params: dict[str, Any] | None = None,
     ) -> dict[str, float]:
         """Estimate continuous State of Power (SoP) over a pulse horizon via 2RC-ECM constraints."""
-        p = self.interpolate_params(temp_c)
+        p = _params if _params is not None else self.interpolate_params(temp_c)
         r0 = p["R0_ohm"] * r_scale
         r1 = p["R1_ohm"] * r_scale
         r2 = p["R2_ohm"] * r_scale
         a1 = float(np.exp(-pulse_duration_s / max(p["tau1_s"], 0.1)))
         a2 = float(np.exp(-pulse_duration_s / max(p["tau2_s"], 0.5)))
 
-        ocv_now = self.ocv(soc, temp_c)
-        docv = self.docv_dsoc(soc, temp_c)
+        ocv_now = self.ocv(soc, temp_c, _params=p)
+        docv = self.docv_dsoc(soc, temp_c, _params=p)
         r_eff = r0 + r1 * (1.0 - a1) + r2 * (1.0 - a2) + docv * (pulse_duration_s / (3600.0 * max(q_eff_ah, 0.2)))
 
         # Discharge peak current limited by voltage floor, SoC floor, and cell rating
@@ -269,9 +264,9 @@ class EKFSoCEstimator:
         P_pred = F @ self.P @ F.T + self.Q
 
         # 3. EKF Measurement Update (Joseph stabilized form)
-        v_model = self.ecm.ocv(soc_pred, temp_c) - float(i_dis_a) * r0 - v1_pred - v2_pred
+        v_model = self.ecm.ocv(soc_pred, temp_c, _params=p) - float(i_dis_a) * r0 - v1_pred - v2_pred
         innov = float(voltage_v) - v_model
-        docv = self.ecm.docv_dsoc(soc_pred, temp_c)
+        docv = self.ecm.docv_dsoc(soc_pred, temp_c, _params=p)
         H = np.array([[docv, -1.0, -1.0]], dtype=float)
 
         S = float((H @ P_pred @ H.T)[0, 0] + self.R)
@@ -295,6 +290,7 @@ class EKFSoCEstimator:
             q_eff_ah=self.q_eff_ah,
             r_scale=self.r_scale,
             i_max_cell_a=i_max_cell_a,
+            _params=p,
         )
 
         return EKFStepResult(

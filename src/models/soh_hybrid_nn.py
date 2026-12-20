@@ -14,6 +14,7 @@ Exports weights, normalization stats, and validation metrics to artifacts/models
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -423,19 +424,41 @@ def train_hybrid_soh_nn(
     return checkpoint
 
 
+_MODEL_CACHE_LOCK = threading.RLock()
+_MODEL_CACHE: dict[str, tuple[HybridSoHTCN, list[str], int, np.ndarray, np.ndarray]] = {}
+
+
+def load_hybrid_soh_model(
+    checkpoint_path: Path | None = None,
+) -> tuple[HybridSoHTCN, list[str], int, np.ndarray, np.ndarray]:
+    """Load and cache the exported HybridSoHTCN checkpoint safely in memory."""
+    torch.set_num_threads(1)
+    cfg = load_config()
+    p = checkpoint_path or resolve_path(cfg.get("paths", {}).get("soh_hybrid_nn_path", "artifacts/models/soh_hybrid_nn.pt"))
+    key = str(p.resolve())
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+        feats = list(ckpt["feature_cols"])
+        seq_len = int(ckpt["seq_len"])
+        mu = np.asarray(ckpt["scaler_mean"], dtype=np.float32)
+        sd = np.asarray(ckpt["scaler_std"], dtype=np.float32)
+        model = HybridSoHTCN(n_features=len(feats), hidden_dim=int(ckpt.get("hidden_dim", 32)))
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        bundle = (model, feats, seq_len, mu, sd)
+        _MODEL_CACHE[key] = bundle
+        return bundle
+
+
 def predict_hybrid_soh_sequence(
     hi_sequence: np.ndarray | pd.DataFrame,
     checkpoint_path: Path | None = None,
 ) -> float:
     """Run inference with exported soh_hybrid_nn.pt on a causal HI window (or single row)."""
-    torch.set_num_threads(1)
-    cfg = load_config()
-    p = checkpoint_path or resolve_path(cfg.get("paths", {}).get("soh_hybrid_nn_path", "artifacts/models/soh_hybrid_nn.pt"))
-    ckpt = torch.load(p, map_location="cpu", weights_only=False)
-    feats = ckpt["feature_cols"]
-    seq_len = int(ckpt["seq_len"])
-    mu = np.asarray(ckpt["scaler_mean"], dtype=np.float32)
-    sd = np.asarray(ckpt["scaler_std"], dtype=np.float32)
+    model, feats, seq_len, mu, sd = load_hybrid_soh_model(checkpoint_path=checkpoint_path)
 
     if isinstance(hi_sequence, pd.DataFrame):
         arr = hi_sequence[feats].to_numpy(dtype=np.float32)
@@ -451,9 +474,6 @@ def predict_hybrid_soh_sequence(
         pad = np.repeat(arr_norm[0:1], seq_len - len(arr_norm), axis=0)
         win = np.vstack([pad, arr_norm])
 
-    model = HybridSoHTCN(n_features=len(feats), hidden_dim=int(ckpt.get("hidden_dim", 32)))
-    model.load_state_dict(ckpt["state_dict"])
-    model.eval()
     with torch.no_grad():
         pred = float(model(torch.from_numpy(win[None, ...])).item())
     return float(np.clip(pred, 0.0, 105.0))
