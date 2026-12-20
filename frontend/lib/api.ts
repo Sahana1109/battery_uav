@@ -11,7 +11,7 @@ import type {
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
-const MAX_CACHE_ENTRIES = 120;
+const MAX_CACHE_ENTRIES = 200;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BASE_DELAY_MS = 2000;
 const DEFAULT_MAX_DELAY_MS = 16000;
@@ -36,6 +36,7 @@ export interface RetryOptions {
 
 const responseCache = new Map<string, unknown>();
 const inFlightCache = new Map<string, Promise<unknown>>();
+let liveDaqBypassSnapshots = false;
 
 function setCacheEntry(key: string, value: unknown): void {
   if (responseCache.has(key)) {
@@ -52,7 +53,6 @@ function setCacheEntry(key: string, value: unknown): void {
 function getCacheEntry<T>(key: string): T | undefined {
   if (!responseCache.has(key)) return undefined;
   const val = responseCache.get(key) as T;
-  // Refresh LRU recency
   responseCache.delete(key);
   responseCache.set(key, val);
   return val;
@@ -102,6 +102,17 @@ function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
       },
     );
   });
+}
+
+async function trySnapshot<T>(snapshotPath: string): Promise<T | null> {
+  if (typeof window === "undefined" || liveDaqBypassSnapshots) return null;
+  try {
+    const res = await fetch(snapshotPath, { cache: "force-cache" });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
 async function rawRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -156,6 +167,7 @@ async function cachedRequest<T>(
   cacheKey: string,
   loader: () => Promise<T>,
   signal?: AbortSignal,
+  snapshotPath?: string,
 ): Promise<T> {
   const cached = getCacheEntry<T>(cacheKey);
   if (cached !== undefined) {
@@ -165,7 +177,15 @@ async function cachedRequest<T>(
 
   let pending = inFlightCache.get(cacheKey) as Promise<T> | undefined;
   if (!pending) {
-    pending = loader()
+    pending = (async () => {
+      if (snapshotPath) {
+        const snap = await trySnapshot<T>(snapshotPath);
+        if (snap !== null) {
+          return snap;
+        }
+      }
+      return loader();
+    })()
       .then((value) => {
         setCacheEntry(cacheKey, value);
         return value;
@@ -207,27 +227,32 @@ export const getBatteries = (signal?: AbortSignal) =>
         (r) => r.batteries,
       ),
     signal,
+    "/snapshots/batteries.json",
   );
 
 export const getBatteryOverview = (batteryId: string, cycleIdx?: number, signal?: AbortSignal) => {
   const cycKey = cycleIdx ?? "latest";
   const qs = cycleIdx ? `?cycle_idx=${cycleIdx}` : "";
-  const path = `/api/battery/${encodeURIComponent(batteryId)}/overview${qs}`;
+  const encodedId = encodeURIComponent(batteryId);
+  const path = `/api/battery/${encodedId}/overview${qs}`;
   return cachedRequest<BatteryOverviewResponse>(
-    `GET:/api/battery/${encodeURIComponent(batteryId)}/overview?cycle=${cycKey}`,
+    `GET:/api/battery/${encodedId}/overview?cycle=${cycKey}`,
     () => requestWithBackoff<BatteryOverviewResponse>(path),
     signal,
+    cycleIdx === undefined ? `/snapshots/overview/${encodedId}.json` : undefined,
   );
 };
 
 export const getBatteryHistory = (batteryId: string, cycleIdx?: number, signal?: AbortSignal) => {
   const cycKey = cycleIdx ?? "latest";
   const qs = cycleIdx ? `?cycle_idx=${cycleIdx}` : "";
-  const path = `/api/battery/${encodeURIComponent(batteryId)}/history${qs}`;
+  const encodedId = encodeURIComponent(batteryId);
+  const path = `/api/battery/${encodedId}/history${qs}`;
   return cachedRequest<BatteryHistoryResponse>(
-    `GET:/api/battery/${encodeURIComponent(batteryId)}/history?cycle=${cycKey}`,
+    `GET:/api/battery/${encodedId}/history?cycle=${cycKey}`,
     () => requestWithBackoff<BatteryHistoryResponse>(path),
     signal,
+    cycleIdx === undefined ? `/snapshots/history/${encodedId}.json` : undefined,
   );
 };
 
@@ -237,7 +262,10 @@ export const predictBattery = (
 ) => {
   const cycKey = body.cycle_idx ?? "latest";
   const stepKey = body.step_index ?? "default";
-  const cacheKey = `POST:/api/battery/predict?battery=${encodeURIComponent(body.battery_id)}&cycle=${cycKey}&h=${body.horizon_cycles}&step=${stepKey}`;
+  const encodedId = encodeURIComponent(body.battery_id);
+  const cacheKey = `POST:/api/battery/predict?battery=${encodedId}&cycle=${cycKey}&h=${body.horizon_cycles}&step=${stepKey}`;
+  const isDefaultSnapshot =
+    body.cycle_idx === undefined && body.step_index === undefined && body.horizon_cycles === 10;
   return cachedRequest<PredictionResponse>(
     cacheKey,
     () =>
@@ -247,6 +275,7 @@ export const predictBattery = (
         body: JSON.stringify(body),
       }),
     signal,
+    isDefaultSnapshot ? `/snapshots/predict/${encodedId}.json` : undefined,
   );
 };
 
@@ -255,16 +284,19 @@ export const getModelPerformance = (signal?: AbortSignal) =>
     "GET:/api/models/performance",
     () => requestWithBackoff<ModelPerformanceResponse>("/api/models/performance"),
     signal,
+    "/snapshots/models_performance.json",
   );
 
 export const getBatteryPhysics = (batteryId: string, cycleIdx?: number, signal?: AbortSignal) => {
   const cycKey = cycleIdx ?? "latest";
   const qs = cycleIdx ? `?cycle_idx=${cycleIdx}` : "";
-  const path = `/api/battery/${encodeURIComponent(batteryId)}/physics${qs}`;
+  const encodedId = encodeURIComponent(batteryId);
+  const path = `/api/battery/${encodedId}/physics${qs}`;
   return cachedRequest<BatteryPhysicsResponse>(
-    `GET:/api/battery/${encodeURIComponent(batteryId)}/physics?cycle=${cycKey}`,
+    `GET:/api/battery/${encodedId}/physics?cycle=${cycKey}`,
     () => requestWithBackoff<BatteryPhysicsResponse>(path),
     signal,
+    cycleIdx === undefined ? `/snapshots/physics/${encodedId}.json` : undefined,
   );
 };
 
@@ -272,10 +304,17 @@ export const evaluatePack = (
   body: { fault_type: string; target_cell: string; n_particles?: number; battery_id?: string; cycle_idx?: number },
   signal?: AbortSignal,
 ) => {
-  const batKey = encodeURIComponent(body.battery_id ?? "default");
+  const batId = body.battery_id ?? "default";
+  const encodedBat = encodeURIComponent(batId);
   const cycKey = body.cycle_idx ?? "latest";
   const nKey = body.n_particles ?? 800;
-  const cacheKey = `POST:/api/pack/evaluate?battery=${batKey}&cycle=${cycKey}&fault=${encodeURIComponent(body.fault_type)}&target=${encodeURIComponent(body.target_cell)}&n=${nKey}`;
+  const cacheKey = `POST:/api/pack/evaluate?battery=${encodedBat}&cycle=${cycKey}&fault=${encodeURIComponent(body.fault_type)}&target=${encodeURIComponent(body.target_cell)}&n=${nKey}`;
+  const isDefaultSnapshot =
+    body.fault_type === "nominal" &&
+    body.target_cell === "C4" &&
+    body.cycle_idx === undefined &&
+    nKey === 600 &&
+    Boolean(body.battery_id);
   return cachedRequest<PackEvaluateResponse>(
     cacheKey,
     () =>
@@ -285,6 +324,7 @@ export const evaluatePack = (
         body: JSON.stringify(body),
       }),
     signal,
+    isDefaultSnapshot ? `/snapshots/pack/${encodedBat}.json` : undefined,
   );
 };
 
@@ -302,6 +342,7 @@ export const startDaqStream = (body: {
   file_path?: string;
   replay_speed?: number;
 }) => {
+  liveDaqBypassSnapshots = true;
   clearApiCache("GET:/api/battery/");
   return rawRequest<DaqStatusResponse>("/api/daq/start", {
     method: "POST",
@@ -310,4 +351,7 @@ export const startDaqStream = (body: {
   });
 };
 
-export const stopDaqStream = () => rawRequest<DaqStatusResponse>("/api/daq/stop", { method: "POST" });
+export const stopDaqStream = () => {
+  liveDaqBypassSnapshots = false;
+  return rawRequest<DaqStatusResponse>("/api/daq/stop", { method: "POST" });
+};

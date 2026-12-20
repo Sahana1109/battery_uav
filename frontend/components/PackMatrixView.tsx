@@ -315,7 +315,10 @@ const VoltageBarChart = memo(function VoltageBarChart({
 export function PackMatrixView({
   batteries,
   selectedId,
+  onSelectId,
+  cycleIdx,
   maxCycle = 100,
+  onCycleIdx,
   onPackEvaluated,
   onFaultEntries,
   paused = false,
@@ -330,17 +333,8 @@ export function PackMatrixView({
   onFaultEntries?: (entries: FaultLogEntry[]) => void;
   paused?: boolean;
 }) {
-  // Decouple simulation anchor/cycle from ordinary matrix cell selection so clicking a cell never triggers POST /api/pack/evaluate.
-  const [packBatteryId, setPackBatteryId] = useState<string>(selectedId || "B0007");
-  const [packCycleIdx, setPackCycleIdx] = useState<number | undefined>(undefined);
-  const [simulationRequested, setSimulationRequested] = useState<boolean>(false);
-
-  const packMeta = useMemo(
-    () => batteries.find((b) => b.battery_id === packBatteryId),
-    [batteries, packBatteryId],
-  );
-  const safeMaxCycle = Math.max(1, packMeta?.valid_cycles ?? maxCycle);
-  const activeCycle = Math.min(safeMaxCycle, Math.max(1, packCycleIdx ?? safeMaxCycle));
+  const safeMaxCycle = Math.max(1, maxCycle);
+  const activeCycle = Math.min(safeMaxCycle, Math.max(1, cycleIdx ?? safeMaxCycle));
   const [faultType, setFaultType] = useState<string>("nominal");
   const [targetCell, setTargetCell] = useState<string>("C4");
   const [daqMode, setDaqMode] = useState<"replay" | "live">("replay");
@@ -359,12 +353,12 @@ export function PackMatrixView({
   }, [daqMode]);
 
   useEffect(() => {
-    if (!simulationRequested) return;
     const ctrl = new AbortController();
     const faultChanged =
       prevFaultRef.current.faultType !== faultType || prevFaultRef.current.targetCell !== targetCell;
     prevFaultRef.current = { faultType, targetCell };
-    const delayMs = faultChanged ? 0 : 120;
+    const isDefaultSnapshot = faultType === "nominal" && targetCell === "C4" && cycleIdx === undefined;
+    const delayMs = faultChanged || isDefaultSnapshot ? 0 : 120;
     const timer = setTimeout(() => {
       setLoading(true);
       setError(null);
@@ -373,8 +367,8 @@ export function PackMatrixView({
           fault_type: faultType,
           target_cell: targetCell,
           n_particles: 600,
-          battery_id: packBatteryId,
-          cycle_idx: packCycleIdx,
+          battery_id: selectedId,
+          cycle_idx: cycleIdx,
         },
         ctrl.signal,
       )
@@ -407,7 +401,7 @@ export function PackMatrixView({
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [simulationRequested, faultType, targetCell, packBatteryId, packCycleIdx, onPackEvaluated, onFaultEntries]);
+  }, [faultType, targetCell, selectedId, cycleIdx, onPackEvaluated, onFaultEntries]);
 
   const frames: PackTelemetryFrame[] = pack?.pack_telemetry_frames ?? [];
   const maxFrameIdx = Math.max(0, frames.length - 1);
@@ -445,16 +439,9 @@ export function PackMatrixView({
 
   const bannerCopy = useMemo(() => {
     if (overallStatus === "unknown") {
-      if (error) {
-        return { title: "TELEMETRY ERROR", sub: "Pack evaluation failed — no Go / No-Go decision is available." };
-      }
-      if (!simulationRequested) {
-        return {
-          title: "SIMULATION READY · NOT RUN",
-          sub: "Select a fault scenario, adjust pack inputs, or click Run Simulation to evaluate the 4S pack.",
-        };
-      }
-      return { title: "EVALUATING / NO TELEMETRY", sub: "Waiting for pack telemetry — no Go / No-Go decision yet." };
+      return error
+        ? { title: "TELEMETRY ERROR", sub: "Pack evaluation failed — no Go / No-Go decision is available." }
+        : { title: "EVALUATING / NO TELEMETRY", sub: "Waiting for pack telemetry — no Go / No-Go decision yet." };
     }
     if (overallStatus === "red") {
       const critAlert = pack?.pack_alerts.find((a) => a.severity === "critical");
@@ -485,7 +472,7 @@ export function PackMatrixView({
       title: "GO · PACK NOMINAL",
       sub: "All series cells within Vc, ΔV, Tc, ΔTpack, Tfet, Coulomb-drift, and RUL limits.",
     };
-  }, [overallStatus, error, simulationRequested, pack, currentFrame]);
+  }, [overallStatus, error, pack, currentFrame]);
 
   const cellMapping = pack?.pack_cell_mapping ?? {};
 
@@ -614,10 +601,7 @@ export function PackMatrixView({
               <div className="inline-flex rounded-[7px] border border-line bg-canvas p-0.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSimulationRequested(true);
-                    setDaqMode("replay");
-                  }}
+                  onClick={() => setDaqMode("replay")}
                   className={cx(
                     "flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium",
                     daqMode === "replay" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
@@ -627,10 +611,7 @@ export function PackMatrixView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSimulationRequested(true);
-                    setDaqMode("live");
-                  }}
+                  onClick={() => setDaqMode("live")}
                   className={cx(
                     "flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-medium",
                     daqMode === "live" ? "bg-ink text-white" : "text-ink-mute hover:text-ink",
@@ -644,26 +625,11 @@ export function PackMatrixView({
                 <>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (!simulationRequested) {
-                        setSimulationRequested(true);
-                        setPlaying(true);
-                      } else {
-                        setPlaying((p) => !p);
-                      }
-                    }}
+                    onClick={() => setPlaying((p) => !p)}
                     className="flex items-center gap-1.5 rounded-[6px] border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-canvas"
                   >
-                    {!simulationRequested ? (
-                      <>
-                        <Play size={13} aria-hidden /> Run Simulation
-                      </>
-                    ) : (
-                      <>
-                        {playing ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
-                        {playing ? "Pause" : "Play"}
-                      </>
-                    )}
+                    {playing ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
+                    {playing ? "Pause" : "Play"}
                   </button>
                   <button
                     type="button"
@@ -700,12 +666,8 @@ export function PackMatrixView({
               <label className="flex items-center gap-1.5 text-ink-mute">
                 C4 Anchor
                 <select
-                  value={packBatteryId}
-                  onChange={(e) => {
-                    setPackBatteryId(e.target.value);
-                    setPackCycleIdx(undefined);
-                    setSimulationRequested(true);
-                  }}
+                  value={selectedId}
+                  onChange={(e) => onSelectId?.(e.target.value)}
                   className="rounded-[6px] border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink"
                 >
                   {batteries.map((b) => (
@@ -716,49 +678,42 @@ export function PackMatrixView({
                 </select>
               </label>
 
-              <div className="flex items-center gap-1.5 text-ink-mute">
-                <label className="flex items-center gap-1.5">
-                  Cycle
-                  <input
-                    type="range"
-                    min={1}
-                    max={safeMaxCycle}
-                    step={1}
-                    value={activeCycle}
-                    onChange={(e) => {
-                      setPackCycleIdx(Number(e.target.value));
-                      setSimulationRequested(true);
-                    }}
-                    aria-label="Aging cycle index"
-                    className="w-20 accent-ink"
-                  />
-                  <span className="num font-semibold text-ink">
-                    #{activeCycle}/{safeMaxCycle}
-                  </span>
-                </label>
-                {activeCycle > 1 ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPackCycleIdx(1);
-                      setSimulationRequested(true);
-                    }}
-                    title="Jump to healthy Cycle 1 baseline"
-                    className="rounded-[5px] border border-line bg-canvas px-1.5 py-0.5 text-[11px] font-semibold text-ink hover:bg-surface"
-                  >
-                    Cyc 1
-                  </button>
-                ) : null}
-              </div>
+              {onCycleIdx ? (
+                <div className="flex items-center gap-1.5 text-ink-mute">
+                  <label className="flex items-center gap-1.5">
+                    Cycle
+                    <input
+                      type="range"
+                      min={1}
+                      max={safeMaxCycle}
+                      step={1}
+                      value={activeCycle}
+                      onChange={(e) => onCycleIdx(Number(e.target.value))}
+                      aria-label="Aging cycle index"
+                      className="w-20 accent-ink"
+                    />
+                    <span className="num font-semibold text-ink">
+                      #{activeCycle}/{safeMaxCycle}
+                    </span>
+                  </label>
+                  {activeCycle > 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => onCycleIdx(1)}
+                      title="Jump to healthy Cycle 1 baseline"
+                      className="rounded-[5px] border border-line bg-canvas px-1.5 py-0.5 text-[11px] font-semibold text-ink hover:bg-surface"
+                    >
+                      Cyc 1
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
               <label className="flex items-center gap-1.5 text-ink-mute">
                 Fault Target
                 <select
                   value={targetCell}
-                  onChange={(e) => {
-                    setTargetCell(e.target.value);
-                    setSimulationRequested(true);
-                  }}
+                  onChange={(e) => setTargetCell(e.target.value)}
                   disabled={faultType === "nominal"}
                   className="rounded-[6px] border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink disabled:opacity-50"
                 >
@@ -800,10 +755,7 @@ export function PackMatrixView({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => {
-                    setFaultType(opt.id);
-                    setSimulationRequested(true);
-                  }}
+                  onClick={() => setFaultType(opt.id)}
                   title={opt.desc}
                   className={cx(
                     "w-full rounded-[8px] border px-4 py-2.5 text-center text-[14px] font-bold transition-colors",
